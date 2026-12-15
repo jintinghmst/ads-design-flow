@@ -15,18 +15,20 @@ CONFIRMED, UNVERIFIED = True, False
 
 COMPONENTS = {
     "R": ("ads_rflib", "R", {"ohm": "R"}, CONFIRMED),
-    "L": ("ads_rflib", "L", {"henry": "L", "ic_a": "InitCond"}, UNVERIFIED),        # L confirmed; InitCond not
-    "C": ("ads_rflib", "C", {"farad": "C", "ic_v": "InitCond"}, UNVERIFIED),        # C confirmed; InitCond not
+    "L": ("ads_rflib", "L", {"henry": "L", "ic_a": "InitCond"}, CONFIRMED),
+    "C": ("ads_rflib", "C", {"farad": "C", "ic_v": "InitCond"}, CONFIRMED),
     "GROUND": ("ads_rflib", "GROUND", {}, CONFIRMED),
-    "VDC": ("ads_sources", "V_DC", {"volt": "Vdc"}, UNVERIFIED),
+    "VDC": ("ads_sources", "V_DC", {"volt": "Vdc"}, CONFIRMED),
     "VPulse": ("ads_sources", "VtPulse", {"low": "Vlow", "high": "Vhigh", "delay": "Delay", "rise": "Rise",
-                                          "fall": "Fall", "width": "Width", "period": "Period"}, UNVERIFIED),
-    "Diode": ("ads_nonlinear", "Diode", {"model": "Model"}, UNVERIFIED),
-    "DiodeModel": ("ads_nonlinear", "Diode_Model", {"i_s": "Is", "n": "N", "r_s": "Rs"}, UNVERIFIED),
-    # the gate-controlled switch as a 2-port symbolically defined device: port 1 = n1-n2 (current
-    # through), port 2 = control voltage; I[1,0] is the port-1 current equation
-    "Switch": ("ads_datacmps", "SDD2P", {"equation": "I[1,0]"}, UNVERIFIED),
-    "Tran": ("ads_simulation", "Tran", {"stop": "StopTime", "step": "MaxTimeStep"}, UNVERIFIED),
+                                          "fall": "Fall", "width": "Width", "period": "Period"}, CONFIRMED),
+    "Diode": ("ads_rflib", "Diode", {"model": "Model"}, CONFIRMED),
+    "DiodeModel": ("ads_rflib", "Diode_Model", {"i_s": "Is", "n": "N", "r_s": "Rs"}, CONFIRMED),
+    # the gate-controlled switch as a 2-port symbolically defined device: port 1 = n1-n2 (the
+    # current through the switch), port 2 = the control voltage. ADS holds the port equations in
+    # one repeated parameter "SDD" whose value is a list of [port, weight, equation] triples
+    # (the GUI shows them as I[1,0], I[2,0]); there is no parameter called "I[1,0]".
+    "Switch": ("ads_datacmps", "SDD2P", {"equation": "SDD"}, CONFIRMED),
+    "Tran": ("ads_simulation", "Tran", {"stop": "StopTime", "step": "MaxTimeStep"}, CONFIRMED),
 }
 
 # value units ADS accepts in parameter strings (confirmed: "3.0 kOhm", "1.0 uF", "2 nH", "10 pF")

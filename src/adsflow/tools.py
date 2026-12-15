@@ -13,7 +13,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .backend.api import CONFIG, Component, Pin, open_backend
+from .backend.api import (CONFIG, Component, Pin, Placement, Pour, StackLayer, Stackup,
+                          Trace, ViaPlacement, open_backend)
 from .core import design, partdata
 
 DOCS = ["pdf"]
@@ -209,5 +210,46 @@ def start_layout(project_dir: str) -> dict:
     return {"stage": s["stage"], "next": s["next"]}
 
 
+def start_board(project_dir: str, stackup: list, outline: list, source: str = "") -> dict:
+    """Create the board (stage 4): its stackup and its outline. Refused until the schematic
+    review is accepted. stackup: [{name, role ("conductor" or "dielectric"), thickness_mm,
+    material}] ordered top to bottom, where material is a name the simulator knows ("Copper",
+    "FR_4", "Rogers_RO4350", "SolderMask"); the conductor names ("top", "bottom", "in1") are
+    what traces and pours are routed on. outline: [[x_mm, y_mm], ...], at least three points.
+    ``source``: the fabricator document the stackup was taken from. Replaces any board there."""
+    design.require_stage(project_dir, 4)
+    stack = Stackup([StackLayer(**l) for l in stackup], source)
+    return open_backend(project_dir).start_board(stack, [tuple(p) for p in outline]) |         {"next": design.status(project_dir)["next"]}
+
+
+def place_parts(project_dir: str, placements: list) -> dict:
+    """Put footprints on the board (stage 4): [{ref, x_mm, y_mm, angle, side ("top"/"bottom")}].
+    Every ref must be on the schematic. Placing a ref again moves it. Parts whose component has
+    no footprint come back in ``without_footprint``: give that component a cell with a layout
+    view, do not leave it off the board."""
+    design.require_stage(project_dir, 4)
+    places = [Placement(**p) for p in placements]
+    return open_backend(project_dir).place(places) | {"next": design.status(project_dir)["next"]}
+
+
+def route_board(project_dir: str, traces: list | None = None, vias: list | None = None,
+                pours: list | None = None) -> dict:
+    """Add copper to the board (stage 4). traces: [{net, layer, points [[x_mm, y_mm], ...],
+    width_mm}]; vias: [{net, x_mm, y_mm, drill_mm, pad_mm}]; pours: [{net, layer, outline
+    [[x_mm, y_mm], ...]}]. ``layer`` is a conductor name from the stackup. Copper adds to what
+    is already there."""
+    design.require_stage(project_dir, 4)
+    b = open_backend(project_dir)
+    return b.add_copper([Trace(**t) for t in (traces or [])],
+                        [ViaPlacement(**v) for v in (vias or [])],
+                        [Pour(**p) for p in (pours or [])]) | {"next": design.status(project_dir)["next"]}
+
+
+def read_board(project_dir: str) -> dict:
+    """The board as the backend reads it: stackup, outline, placed footprints and copper."""
+    return open_backend(project_dir).read_board()
+
+
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
-         design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify, start_layout]
+         design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
+         start_layout, start_board, place_parts, route_board, read_board]

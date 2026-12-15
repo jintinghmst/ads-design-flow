@@ -7,3 +7,6 @@ dist/
 # ADS simulation output and vendor data never go in the repo
 *.ds
 vendor/
+# ADS writes these into whatever directory it is run from
+de_sim.cfg
+hpeesofsim.cfg

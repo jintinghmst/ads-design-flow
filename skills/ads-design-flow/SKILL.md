@@ -29,6 +29,7 @@ All work goes through the `adsflow` MCP tools. Never edit ADS libraries, the rec
 | `design/01_specification.pdf` | 1. Specification (gate 1) |
 | `design/02_part_selection.pdf` | 2. Parts and schematic (accepted with the review) |
 | `design/03_schematic_review.pdf` | 3. Schematic simulation (gate 2) |
+| `board.json` | 4. the stackup, the outline and what has been placed |
 | `iteration<N>/` (`sim/scripts`, `sim/inputs`, `sim/results`, `sim/figures`, `reports`) | 3. pre-layout and 5. post-layout verification |
 
 `design_status` returns the stage, the verification runs and the next step the gates allow;
@@ -41,7 +42,7 @@ call it first when resuming a design and before any schematic or layout work.
 | 1. Specification | `write_spec` | **user accepts** |
 | 2. Parts and schematic | size the circuit, choose parts, `write_part_selection` (draft), `build_schematic` with an MPN on every part | none |
 | 3. Schematic simulation | `fetch_part_data` (fetch, record, model, apply), `verify` on the schematic (ADS Transient, ideal copper); fix every FAIL in the parts or schematic and re-run; then `write_schematic_review` | **user accepts the review** |
-| 4. Layout | `start_layout`, then ADS layout | none |
+| 4. Layout | `start_layout`, then `start_board` (stackup and outline), `place_parts`, `route_board` | none |
 | 5. Post-layout verification | `verify` again in a new iteration with extracted parasitics (PIPro, Momentum); a FAIL is fixed in the layout | none |
 | 6. Manufacture | Gerber / ODB++ export | **explicit yes before ordering or uploading** |
 
@@ -64,7 +65,8 @@ The tools enforce them:
   `approve_record(record="schematic_review")` is refused while the simulation has a FAIL, or
   when the schematic, results, parts or specification changed after the review was written.
   Accepting the review also accepts the part selection.
-- `start_layout` is refused until the review is accepted and the schematic is unchanged since.
+- `start_layout`, `start_board`, `place_parts` and `route_board` are refused until the review is
+  accepted and the schematic is unchanged since.
 - Revising the specification reopens the parts and the review; changing the schematic after
   the review reopens the review (re-simulate, rewrite, ask again).
 
@@ -122,11 +124,35 @@ library=..., cell=...)`.
    items, and the PDF paths; ask the user to accept the review or ask for changes. On
    acceptance: `approve_record(record="schematic_review", ...)`.
 
-## Stages 4 to 6
+## Stage 4: layout
 
-Layout only after `start_layout` succeeds. After layout, the suite runs again with the board's
-parasitics; a FAIL is fixed in the layout, and a fix that needs a schematic change goes back to
-stage 3 and the user. Manufacturing outputs only on the user's explicit yes.
+Only after `start_layout` succeeds. The board is built in three steps, and the tools refuse
+every one of them until the schematic review is accepted.
+
+1. `start_board(stackup, outline, source)`. The **stackup** is the fabricator's, top to bottom:
+   `[{name, role, thickness_mm, material}]`, where `role` is `conductor` or `dielectric` and
+   `material` is a name the simulator knows (`Copper`, `FR_4`, `FR_4_Core`, `Rogers_RO4350`,
+   `SolderMask`). Cite the fabricator document in `source`; if the user has not given a
+   stackup, ask for one rather than inventing a thickness, because stage 5 extracts the board's
+   parasitics from it. The **outline** is `[[x_mm, y_mm], ...]`, at least three points.
+   The conductor names (`top`, `bottom`, `in1`) are what traces and pours are then routed on.
+2. `place_parts([{ref, x_mm, y_mm, angle, side}])`. Every `ref` must be on the schematic;
+   placing one again moves it. Anything in `without_footprint` has no layout view for its
+   cell: give that component a cell that has one, never leave it off the board.
+   Place by function, not alphabetically: the input loop (IC, input capacitor, their return)
+   tightest, then the switch node small, then the output loop.
+3. `route_board(traces, vias, pours)`: traces carry a `net`, a stackup `layer`, `points` and a
+   `width_mm` sized for the current it carries; pours are planes; vias stitch the return path.
+
+`read_board` reads the whole board back. A board is "laid out" once parts are on it, not when
+the outline alone exists, so `design_status` stays at stage 4 until `place_parts` has run.
+
+## Stages 5 and 6
+
+After layout the suite runs again with the board's parasitics; a FAIL is fixed in the layout,
+and a fix that needs a schematic change goes back to stage 3 and the user. Manufacturing
+outputs only on the user's explicit yes. Neither is implemented yet: post-layout extraction
+and Gerber/ODB++ export have no backend, and `verify` says so rather than guessing.
 
 ## Rules
 

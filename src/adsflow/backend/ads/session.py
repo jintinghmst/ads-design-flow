@@ -15,14 +15,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from dataclasses import asdict
 from pathlib import Path
 
 from ...core import circuit as ck
-from ..api import Component, Pin, config
+from ..api import Component, Pin, Placement, Pour, Stackup, Trace, ViaPlacement, config
 from .components import COMPONENTS, UNITS
 from .worker import tree_hash
 
 MARK = "@@ADSFLOW@@"
+BOARD = "board.json"            # the stackup and outline the board was started with
 
 
 def hpeesof_dir() -> Path | None:
@@ -91,9 +93,11 @@ class AdsBackend:
         return tree_hash(self._view("layout"))
 
     def board_laid_out(self) -> bool:
-        # UNVERIFIED: a layout view folder is taken to mean a laid-out board; confirm it is not
-        # created empty alongside the schematic.
-        return self._view("layout").is_dir()
+        """A board with parts on it. The layout view folder appears as soon as ``start_board``
+        runs (confirmed on ADS 2026: a schematic-only cell has no layout folder), but a bare
+        outline is not a laid-out board, so the placed parts recorded in board.json decide it.
+        Both are read from disk, so this needs no ADS and no licence."""
+        return self._view("layout").is_dir() and bool(self._board_record().get("placed"))
 
     # ── the design (through ADS) ──
     def components(self) -> dict[str, Component]:
@@ -131,6 +135,57 @@ class AdsBackend:
     def set_fields(self, ref: str, fields: dict[str, str]) -> None:
         call_worker(self._req("set_fields", ref=ref, fields=fields))
 
+    # ── the board (stage 4) ──
+    def _board_record(self) -> dict:
+        """The stackup and outline this project's board was started with, kept beside the
+        workspace: a conductor layer's name ("top", "bottom") is adsflow's and the fabricator's,
+        where ADS stores only the drawing layer it was bound to."""
+        p = self.project / BOARD
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+
+    def start_board(self, stackup: Stackup, outline: list[tuple[float, float]]) -> dict:
+        stackup.check()
+        if len(outline) < 3:
+            raise ValueError("a board outline needs at least three points")
+        layers = [asdict(l) for l in stackup.layers]
+        res = call_worker(self._req("start_board", stackup=layers, outline=[list(p) for p in outline]))
+        (self.project / BOARD).write_text(
+            json.dumps({"stackup": {"layers": layers, "source": stackup.source},
+                        "outline": [list(p) for p in outline], "placed": []}, indent=1), encoding="utf-8")
+        return res | {"board": str(self.project / BOARD)}
+
+    def place(self, placements: list[Placement]) -> dict:
+        if not self._board_record():
+            raise ValueError("no board yet: start_board first")
+        known = self.components()
+        reqs = []
+        for p in placements:
+            c = known.get(p.ref)
+            if c is None:
+                raise ValueError(f"{p.ref} is not on the schematic")
+            reqs.append(asdict(p) | {"model": c.model})
+        res = call_worker(self._req("place", placements=reqs))
+        rec = self._board_record()
+        rec["placed"] = sorted(set(rec.get("placed") or []) | set(res["placed"]))
+        (self.project / BOARD).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+        return res
+
+    def add_copper(self, traces: list[Trace], vias: list[ViaPlacement], pours: list[Pour]) -> dict:
+        rec = self._board_record()
+        if not rec:
+            raise ValueError("no board yet: start_board first")
+        conductors = [l["name"] for l in rec["stackup"]["layers"] if l["role"] == "conductor"]
+        return call_worker(self._req("add_copper", conductors=conductors,
+                                     traces=[asdict(t) for t in traces],
+                                     vias=[asdict(v) for v in vias],
+                                     pours=[asdict(p) for p in pours]))
+
+    def read_board(self) -> dict:
+        rec = self._board_record()
+        if not self.board_laid_out():
+            return {"board": None} | rec
+        return call_worker(self._req("read_board")) | rec | {"fingerprint": self.board_fingerprint()}
+
     # ── simulation ──
     def transient(self, circuit: ck.Circuit, out_dir: Path) -> dict:
         circuit.check()
@@ -139,9 +194,13 @@ class AdsBackend:
                                     out_dir=str(Path(out_dir) / "ads_transient")))
         import numpy as np
         data = dict(np.load(res["npz"]))
+        # ADS names a node column after its wire label ("VOUT"), a device column after the device
+        # ("Vin.i" for a source current), and adds "tranorder". Splitting on "." would collide the
+        # node VIN with the current Vin.i, so the dot is kept.
         out = {"time": data.get("time", next(iter(data.values())))}
-        for k, v in data.items():                     # node columns are named after the wire labels
-            out[k.split(".")[0].lower()] = v           # UNVERIFIED: dataset column naming
+        for k, v in data.items():
+            if k not in ("time", "tranorder"):
+                out[k.lower()] = v
         return out
 
 
@@ -153,8 +212,11 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
 
     def put(kind, name, pins, values):
         lib, cell, names, _ = COMPONENTS[kind]
-        params = {names[k]: (_fmt(v, UNITS.get(k, "")) if isinstance(v, (int, float)) else str(v))
-                  for k, v in values.items() if v is not None and k in names}
+        def one(k, v):
+            if isinstance(v, list):               # a repeated parameter (SDD port equations)
+                return v
+            return _fmt(v, UNITS.get(k, "")) if isinstance(v, (int, float)) else str(v)
+        params = {names[k]: one(k, v) for k, v in values.items() if v is not None and k in names}
         placed.append({"kind": kind, "name": name, "model": f"{lib}:{cell}", "pins": pins, "params": params})
 
     for m in c.models:
@@ -175,8 +237,10 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
         elif isinstance(e, ck.Diode):
             put("Diode", e.name, {"1": e.anode, "2": e.cathode}, {"model": e.model})
         elif isinstance(e, ck.Switch):
+            # I[1,0]: the current through the switch; I[2,0]: the control port, left all but open
             eq = f"_v1*({e.g_off:g} + min(max(_v2/{e.v_full:g}, 0), 1)/{e.r_on:.9g})"
-            put("Switch", e.name, {"1": e.n1, "2": e.n2, "3": e.ctrl, "4": "0"}, {"equation": eq})
+            put("Switch", e.name, {"1": e.n1, "2": e.n2, "3": e.ctrl, "4": "0"},
+                {"equation": [["1", "0", eq], ["2", "0", "_v2/1e9"]]})
         else:
             raise ValueError(f"no ADS rendering for {type(e).__name__}")
     lib, cell, names, _ = COMPONENTS["Tran"]

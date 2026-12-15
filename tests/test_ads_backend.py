@@ -30,11 +30,13 @@ def test_the_buck_testbench_renders_to_ads_components():
     assert by["RLOAD"]["params"] == {"R": "5 Ohm"} and by["RLOAD"]["pins"] == {"1": "vload", "2": "lgnd"}
     assert by["VGH"]["model"] == "ads_sources:VtPulse" and by["VGH"]["params"]["Period"] == "2.5e-06 s"
     assert by["SHS"]["pins"] == {"1": "vic", "2": "sw", "3": "gh", "4": "0"}
-    assert "_v1*(1e-06 + min(max(_v2/5, 0), 1)/0.1)" == by["SHS"]["params"]["I[1,0]"]
-    assert by["DBODY"]["model"] == "ads_nonlinear:Diode_Model" and by["DLS"]["params"] == {"Model": "DBODY"}
+    # ADS holds an SDD's port equations in one repeated parameter, as [port, weight, equation]
+    assert by["SHS"]["params"]["SDD"] == [["1", "0", "_v1*(1e-06 + min(max(_v2/5, 0), 1)/0.1)"],
+                                          ["2", "0", "_v2/1e9"]]
+    assert by["DBODY"]["model"] == "ads_rflib:Diode_Model" and by["DLS"]["params"] == {"Model": "DBODY"}
     assert tran == {"name": "Tran1", "model": "ads_simulation:Tran",
                     "params": {"StopTime": "0.001 s", "MaxTimeStep": "6.25e-09 s"}}
-    assert set(components.unverified()) >= {"VPulse", "Switch", "Tran"}       # stated, not hidden
+    assert components.unverified() == []        # every row settled on ADS 2026 (build 630)
 
 
 def test_gates_read_the_workspace_on_disk_without_ads(tmp_path, monkeypatch):

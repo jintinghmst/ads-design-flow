@@ -48,6 +48,77 @@ class Waveforms:
     source: str = ""                           # what produced them: simulator, netlist, dataset path
 
 
+# ── the board (stage 4) ──
+# Lengths are millimetres throughout, the unit a fabricator quotes a stackup and a track width in.
+# Conductor layers are named by the stackup ("top", "bottom", "in1"), never by the EDA tool's own
+# layer names, so a trace means the same thing whichever backend draws it.
+
+@dataclass
+class StackLayer:
+    """One layer of the fabricator's stackup, ordered top to bottom."""
+    name: str                                  # "top", "core", "bottom"
+    role: str                                  # "conductor" or "dielectric"
+    thickness_mm: float
+    material: str                              # a material the backend knows: "Copper", "FR_4"
+
+
+@dataclass
+class Stackup:
+    layers: list[StackLayer]                   # top to bottom; conductors and dielectrics alternate
+    source: str = ""                           # the fabricator document this came from
+
+    def conductors(self) -> list[str]:
+        return [l.name for l in self.layers if l.role == "conductor"]
+
+    def check(self) -> None:
+        roles = {l.role for l in self.layers}
+        if not roles <= {"conductor", "dielectric"}:
+            raise ValueError(f"a stackup layer is 'conductor' or 'dielectric', not {sorted(roles)}")
+        names = [l.name for l in self.layers]
+        if len(set(names)) != len(names):
+            raise ValueError(f"the stackup repeats a layer name: {names}")
+        if len(self.conductors()) < 1:
+            raise ValueError("a stackup needs at least one conductor layer")
+        for l in self.layers:
+            if l.thickness_mm <= 0:
+                raise ValueError(f"stackup layer {l.name}: thickness_mm must be positive")
+
+
+@dataclass
+class Placement:
+    """Where one schematic component sits on the board."""
+    ref: str
+    x_mm: float
+    y_mm: float
+    angle: float = 0.0                         # degrees, anticlockwise
+    side: str = "top"                          # "top" or "bottom"
+
+
+@dataclass
+class Trace:
+    net: str
+    layer: str                                 # a conductor layer name from the stackup
+    points: list[tuple[float, float]]          # mm, at least two
+    width_mm: float
+
+
+@dataclass
+class ViaPlacement:
+    net: str
+    x_mm: float
+    y_mm: float
+    drill_mm: float
+    pad_mm: float
+
+
+@dataclass
+class Pour:
+    """A filled copper area, usually a ground or power plane."""
+    net: str
+    layer: str
+    outline: list[tuple[float, float]]         # mm, at least three points
+
+
 @runtime_checkable
 class Backend(Protocol):
     name: str
@@ -64,6 +135,22 @@ class Backend(Protocol):
     # ── editing the schematic (stage 2) ──
     def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]]) -> dict: ...
     def set_fields(self, ref: str, fields: dict[str, str]) -> None: ...
+
+    # ── the board (stage 4) ──
+    def start_board(self, stackup: Stackup, outline: list[tuple[float, float]]) -> dict:
+        """Create the board: its stackup (the substrate a stage 5 extraction reads) and its
+        outline. Replaces any board already there."""
+        ...
+
+    def place(self, placements: list[Placement]) -> dict:
+        """Put each component's footprint on the board. Reports refs with no footprint."""
+        ...
+
+    def add_copper(self, traces: list[Trace], vias: list[ViaPlacement], pours: list[Pour]) -> dict: ...
+
+    def read_board(self) -> dict:
+        """The board as the backend reads it: stackup, outline, placements and copper."""
+        ...
 
     # ── simulation (stages 3 and 5) ──
     def transient(self, circuit, out_dir: Path) -> dict:

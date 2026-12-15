@@ -11,7 +11,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .api import CONFIG, Component, Pin, Waveforms
+from .api import (CONFIG, Component, Pin, Placement, Pour, Stackup, Trace, ViaPlacement,
+                  Waveforms)
 
 DESIGN = "fake_design.json"
 
@@ -102,6 +103,54 @@ class FakeBackend:
     def lay_out(self, footprints: dict[str, tuple[float, float]]) -> None:
         """Stand-in for stage 4: record footprint positions as the board."""
         self._save({"footprints": footprints}, "board")
+
+    # ── the board (stage 4) ──
+    def start_board(self, stackup: Stackup, outline: list[tuple[float, float]]) -> dict:
+        stackup.check()
+        if len(outline) < 3:
+            raise ValueError("a board outline needs at least three points")
+        self._save({"stackup": {"layers": [asdict(l) for l in stackup.layers], "source": stackup.source},
+                    "outline": [list(p) for p in outline], "footprints": {},
+                    "traces": [], "vias": [], "pours": []}, "board")
+        return {"conductors": stackup.conductors(), "outline_points": len(outline)}
+
+    def _board(self) -> dict:
+        board = self._load("board")
+        if not board or "stackup" not in board:
+            raise ValueError("no board yet: start_board first")
+        return board
+
+    def place(self, placements: list[Placement]) -> dict:
+        board, known = self._board(), self.components()
+        placed, missing = [], []
+        for p in placements:
+            if p.ref not in known:
+                raise ValueError(f"{p.ref} is not on the schematic")
+            if not known[p.ref].model:
+                missing.append({"ref": p.ref, "model": ""})
+                continue
+            board["footprints"][p.ref] = asdict(p)
+            placed.append(p.ref)
+        self._save(board, "board")
+        return {"placed": placed, "without_footprint": missing}
+
+    def add_copper(self, traces: list[Trace], vias: list[ViaPlacement], pours: list[Pour]) -> dict:
+        board = self._board()
+        conductors = [l["name"] for l in board["stackup"]["layers"] if l["role"] == "conductor"]
+        for item in list(traces) + list(pours):
+            if item.layer not in conductors:
+                raise ValueError(f"copper on unknown layer {item.layer!r}; the stackup has {conductors}")
+        board["traces"] += [asdict(t) for t in traces]
+        board["vias"] += [asdict(v) for v in vias]
+        board["pours"] += [asdict(p) for p in pours]
+        self._save(board, "board")
+        return {"traces": len(traces), "vias": len(vias), "pours": len(pours)}
+
+    def read_board(self) -> dict:
+        board = self._load("board")
+        if not board or "stackup" not in board:
+            return {"board": None}
+        return board | {"fingerprint": self.board_fingerprint()}
 
     # ── simulation ──
     def transient(self, circuit, out_dir: Path) -> dict:
