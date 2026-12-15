@@ -1,0 +1,9 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.venv/
+# ADS simulation output and vendor data never go in the repo
+*.ds
+vendor/

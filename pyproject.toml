@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ads-design-flow"
+version = "0.1.0"
+description = "Staged, simulation-gated PCB design flow in Keysight ADS, driven by an AI agent over MCP"
+readme = "README.md"
+license = "AGPL-3.0-only"
+requires-python = ">=3.10"
+dependencies = ["numpy", "matplotlib", "pymupdf", "python-docx", "reportlab", "markdown"]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.2"]
+test = ["pytest"]
+
+[project.scripts]
+adsflow-mcp = "adsflow.mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["ads: needs Keysight ADS (HPEESOF_DIR) and its licences", "slow: runs longer than a few seconds"]

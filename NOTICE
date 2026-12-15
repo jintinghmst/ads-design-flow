@@ -1,0 +1,11 @@
+ads-design-flow
+Copyright (C) 2026 the ads-design-flow authors
+
+This program is licensed under the GNU Affero General Public License, version 3 only.
+
+src/adsflow/core/ is derived from the simulation package (sim/konnect_sim) of Konnect,
+https://github.com/jintinghmst/Konnect (fork of https://github.com/mixelpixx/Konnect),
+licensed AGPL-3.0-only, at commit 05dcbdeeae4023982b20009dbc2d0f3c41863607 (branch
+my_konnect, "Update:Workflow order", with the schematic-review stage). Changes: the KiCad file
+access is replaced by the backend contract in src/adsflow/backend, and names and data folders
+are changed from Konnect to adsflow.
