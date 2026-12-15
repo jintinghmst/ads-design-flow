@@ -28,9 +28,21 @@ docs/                  design notes; ads-verification.md lists the ADS API calls
 ## Status
 
 - Phase 0 (core, backend contract, fake backend, gate tests): done.
-- Phase 1 (MCP server on the fake backend, skills): next.
+- Phase 1 (MCP server on the fake backend, the `ads-design-flow` skill, plugin manifest): done.
 - Phase 2-4 (ADS backend: schematic, simulation, layout, extraction): need a machine with ADS 2027
   and its licences (Transient; PIPro and Momentum for stage 5).
+
+## Use with Claude Code
+
+```
+pip install -e .[mcp]
+claude mcp add adsflow -- adsflow-mcp
+```
+
+or install the repository as a plugin (`.claude-plugin/plugin.json`), which adds the server and
+the `skills/`. The tools: `create_project`, `write_spec`, `write_part_selection`,
+`build_schematic`, `set_part_fields`, `read_schematic`, `fetch_part_data`,
+`write_schematic_review`, `approve_record`, `design_status`, `start_layout`.
 
 ## Development
 

@@ -1,0 +1,158 @@
+"""The tools an agent drives the flow with, as plain functions (the MCP server registers them).
+
+Each returns a JSON-serialisable dict. Gates are enforced here and in ``core.design``, so they
+hold whatever the agent does:
+
+- the specification and the schematic review are accepted only with the user's own words;
+- the schematic is drawn only after the specification is accepted (stage 2);
+- the layout starts only after the schematic review is accepted (stage 4).
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+from .backend.api import CONFIG, Component, Pin, open_backend
+from .core import design, partdata
+
+DOCS = ["pdf"]
+
+
+def _docs(documents):
+    return DOCS if documents is None else list(documents)
+
+
+# ── project ──
+
+def create_project(project_dir: str, backend: str = "ads", workspace: str = "", library: str = "",
+                   cell: str = "") -> dict:
+    """Start a design project folder: adsflow.json names the backend ("ads", or "fake" for a
+    dry run) and, for ADS, the workspace, library and cell that hold the schematic and layout.
+    Refused when the folder already holds a project."""
+    root = Path(project_dir)
+    if (root / CONFIG).is_file():
+        raise ValueError(f"{root} is already a project ({CONFIG} exists)")
+    if backend not in ("ads", "fake"):
+        raise ValueError("backend must be 'ads' or 'fake'")
+    root.mkdir(parents=True, exist_ok=True)
+    cfg = {"backend": backend} | {k: v for k, v in (("workspace", workspace), ("library", library),
+                                                     ("cell", cell)) if v}
+    (root / CONFIG).write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return {"project": str(root), "config": cfg, "next": design.status(root)["next"]}
+
+
+# ── stage records ──
+
+def write_spec(project_dir: str, title: str, requirements: list, brief: str = "", notes: list | None = None,
+               change: str = "", documents: list | None = None) -> dict:
+    """Write the specification (stage 1) as a draft for the user to accept:
+    design/01_specification.pdf. Each requirement: {id, category, parameter, condition,
+    criterion, origin (user / assumed / "standard: <doc>" / "datasheet: <doc>"), rationale,
+    verification}. Any change starts the next draft revision."""
+    reqs = [design.Requirement(**r) for r in requirements]
+    return design.write_spec(project_dir, title, reqs, brief, notes, change, _docs(documents))
+
+
+def write_part_selection(project_dir: str, title: str, parts: list, notes: list | None = None,
+                         change: str = "", documents: list | None = None) -> dict:
+    """Write the part selection (stage 2, with the schematic) as a draft:
+    design/02_part_selection.pdf. Refused until the specification is accepted; accepted with the
+    schematic review. Each part: {role, part (MPN), reasons [..], requirements [ids], manufacturer,
+    key_values, alternatives [..], datasheet, sourcing, references, risks}."""
+    choices = [design.PartChoice(**p) for p in parts]
+    return design.write_parts(project_dir, title, choices, notes, change, _docs(documents))
+
+
+def write_schematic_review(project_dir: str, iteration: int | None = None, documents: list | None = None) -> dict:
+    """Write the schematic review (end of stage 3), the gate before layout:
+    design/03_schematic_review.pdf with the schematic's simulation results, FAILs (none may remain
+    for acceptance), open INCOMPLETE items and checks re-run after layout."""
+    return design.write_review(project_dir, iteration, _docs(documents))
+
+
+def approve_record(project_dir: str, record: str, approved_by: str, statement: str,
+                   documents: list | None = None) -> dict:
+    """Record the user's acceptance of the specification (gate 1) or the schematic review (gate 2,
+    which also accepts the part selection). Call only after the user accepted it in their own words,
+    and pass those words as ``statement``."""
+    return design.approve(project_dir, record, approved_by, statement, _docs(documents))
+
+
+def design_status(project_dir: str) -> dict:
+    """The stage (1 specification, 2 parts and schematic, 3 schematic simulation and review,
+    4 layout, 5 post-layout verification, 6 manufacture), the records, the verification runs and
+    the next step the gates allow."""
+    return design.status(project_dir)
+
+
+# ── the schematic (stage 2) ──
+
+def read_schematic(project_dir: str) -> dict:
+    """The schematic as the backend reads it: components (value, fields such as MPN, pins and
+    their nets) and nets."""
+    b = open_backend(project_dir)
+    if not b.has_schematic():
+        return {"schematic": None, "next": design.status(project_dir)["next"]}
+    return {"fingerprint": b.schematic_fingerprint(),
+            "components": {r: asdict(c) for r, c in b.components().items()},
+            "nets": {n: [list(p) for p in pins] for n, pins in b.nets().items()}}
+
+
+def build_schematic(project_dir: str, components: list, connections: list) -> dict:
+    """Draw (or redraw) the schematic. Allowed from stage 2 (accepted specification).
+    components: [{ref, value, model (library:cell), fields {MPN, Manufacturer, LCSC, ...},
+    pins [{number, name}]}]; connections: [[ref, pin number, net]]. Every component should carry
+    its MPN so stage 3 can fetch its data. A redraw after the schematic review reopens it."""
+    design.require_stage(project_dir, 2)
+    comps = [Component(c["ref"], c.get("value", ""), dict(c.get("fields") or {}),
+                       [Pin(**p) for p in c.get("pins") or []], c.get("model", "")) for c in components]
+    missing = sorted(c.ref for c in comps if not c.fields.get("MPN"))
+    out = open_backend(project_dir).build_schematic(comps, [tuple(x) for x in connections])
+    return out | {"without_mpn": missing, "next": design.status(project_dir)["next"]}
+
+
+def set_part_fields(project_dir: str, ref: str, fields: dict) -> dict:
+    """Set fields (MPN, Manufacturer, LCSC, Rating, ...) on one schematic component. Allowed from
+    stage 2; a change after the schematic review reopens it."""
+    design.require_stage(project_dir, 2)
+    open_backend(project_dir).set_fields(ref, {k: str(v) for k, v in fields.items()})
+    return {"ref": ref, "fields": fields, "next": design.status(project_dir)["next"]}
+
+
+# ── manufacturer data ──
+
+def fetch_part_data(action: str, mpn: str = "", role: str = "", lcsc: str = "", url: str = "",
+                    pdf_path: str = "", values: list | None = None, project_dir: str = "",
+                    refresh: bool = False) -> dict:
+    """Manufacturer data per MPN in the user's cache. Actions:
+    fetch (download the datasheet: mpn, role, optional lcsc/url/pdf_path),
+    record (keep values only with a verbatim quote from the cited page: values [{field, value,
+    page, quote, note}]), model (ESR/ESL/C from a vendor capacitor netlist),
+    status (what is recorded and missing: mpn, or project_dir for every schematic part)."""
+    if action == "fetch":
+        return partdata.fetch(mpn, role, lcsc or None, url or None, pdf_path or None, refresh)
+    if action == "record":
+        if not values:
+            raise ValueError("record needs values")
+        return partdata.record(mpn, values)
+    if action == "model":
+        return partdata.model(mpn)
+    if action == "status":
+        if project_dir:
+            return partdata.project_parts(project_dir)
+        return partdata.part(mpn)
+    raise ValueError("action must be fetch, record, model or status")
+
+
+# ── layout (stage 4) ──
+
+def start_layout(project_dir: str) -> dict:
+    """Check that the layout may start: the schematic review is accepted and the schematic is
+    unchanged since. Call before any layout work; the layout tools call it too."""
+    s = design.require_stage(project_dir, 4)
+    return {"stage": s["stage"], "next": s["next"]}
+
+
+TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
+         design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, start_layout]

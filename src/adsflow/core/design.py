@@ -502,3 +502,16 @@ def status(project: str | Path) -> dict:
     return {"stage": stage, "specification": brief(spec), "part_selection": brief(parts),
             "schematic_review": brief(review), "next": nxt,
             "verification": [{k: r[k] for k in ("iteration", "stage", "counts", "fails")} for r in runs]}
+
+
+STAGE_WORK = {2: "parts and the schematic", 4: "layout"}
+
+
+def require_stage(project: str | Path, stage: int) -> dict:
+    """Refuse work the gates do not allow yet: the schematic (stage 2) needs an accepted
+    specification, the layout (stage 4) an accepted schematic review on the current schematic."""
+    s = status(project)
+    if s["stage"] < stage:
+        raise PermissionError(f"{STAGE_WORK.get(stage, f'stage {stage} work')} is not allowed yet "
+                              f"(design at stage {s['stage']}): {s['next']}")
+    return s

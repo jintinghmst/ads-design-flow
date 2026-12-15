@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy", "matplotlib", "pymupdf", "python-docx", "reportlab", "markdown"]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.2"]
+mcp = ["mcp>=2"]
 test = ["pytest"]
 
 [project.scripts]

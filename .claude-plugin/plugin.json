@@ -1,0 +1,10 @@
+{
+  "name": "ads-design-flow",
+  "version": "0.1.0",
+  "description": "Staged, simulation-gated PCB design in Keysight ADS: specification, parts and schematic, schematic simulation and review, layout, post-layout verification.",
+  "license": "AGPL-3.0-only",
+  "skills": "./skills/",
+  "mcpServers": {
+    "adsflow": {"command": "adsflow-mcp"}
+  }
+}
