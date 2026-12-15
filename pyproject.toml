@@ -9,7 +9,7 @@ description = "Staged, simulation-gated PCB design flow in Keysight ADS, driven 
 readme = "README.md"
 license = "AGPL-3.0-only"
 requires-python = ">=3.10"
-dependencies = ["numpy", "matplotlib", "pymupdf", "python-docx", "reportlab", "markdown"]
+dependencies = ["numpy", "scipy", "matplotlib", "pillow", "pymupdf", "python-docx", "reportlab"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=2"]
