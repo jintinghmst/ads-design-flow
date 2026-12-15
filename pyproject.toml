@@ -17,6 +17,7 @@ test = ["pytest"]
 
 [project.scripts]
 adsflow-mcp = "adsflow.mcp.server:main"
+adsflow-doctor = "adsflow.backend.ads.doctor:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

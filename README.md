@@ -29,9 +29,12 @@ docs/                  design notes; ads-verification.md lists the ADS API calls
 
 - Phase 0 (core, backend contract, fake backend, gate tests): done.
 - Phase 1 (MCP server on the fake backend, the `ads-design-flow` skill, plugin manifest): done.
-- Phase 2 (in progress): the standard buck suite runs on the backend; its switching testbench is
-  a simulator-neutral circuit (`core/circuit.py`) for the ADS backend to render. The ADS backend
-  itself (`backend/ads/`) is next, written from Keysight's API documentation.
+- Phase 2 (done, unverified on ADS): the standard buck suite runs on the backend; its switching
+  testbench is a simulator-neutral circuit (`core/circuit.py`). The ADS backend (`backend/ads/`)
+  builds and reads schematics and runs the testbench in ADS Transient through a worker under
+  ADS's own Python. It is written from Keysight's API documentation; `docs/ads-verification.md`
+  lists what is confirmed and what `adsflow-doctor` and `pytest -m ads` must settle on the ADS
+  machine.
 - Phase 3-4 (ADS on a real installation; layout, extraction): need a machine with ADS 2027 and
   its licences (Transient; PIPro and Momentum for stage 5).
 

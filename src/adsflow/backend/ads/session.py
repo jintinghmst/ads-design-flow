@@ -1,0 +1,186 @@
+"""The ADS backend (server side). Anything that needs Keysight's API runs in ``worker.py`` under
+ADS's bundled Python; this side only finds ADS, sends requests and reads files.
+
+Fingerprints and "is there a schematic / a layout" are read from the workspace on disk (the
+OpenAccess view folders), so the stage gates work on any machine, with or without a licence.
+
+``adsflow.json`` for an ADS project::
+
+    {"backend": "ads", "workspace": "buck_wrk", "library": "buck_lib", "cell": "buck"}
+
+``workspace`` is relative to the project folder unless absolute.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from ...core import circuit as ck
+from ..api import Component, Pin, config
+from .components import COMPONENTS, UNITS
+from .worker import tree_hash
+
+MARK = "@@ADSFLOW@@"
+
+
+def hpeesof_dir() -> Path | None:
+    d = os.environ.get("HPEESOF_DIR")
+    return Path(d) if d and Path(d).is_dir() else None
+
+
+def ads_python() -> Path | None:
+    """ADS's bundled interpreter ($HPEESOF_DIR/tools/python)."""
+    root = hpeesof_dir()
+    if root is None:
+        return None
+    for rel in ("tools/python/python.exe", "tools/python/bin/python3", "tools/python/bin/python"):
+        if (root / rel).is_file():
+            return root / rel
+    return None
+
+
+def call_worker(request: dict, timeout: float = 3600) -> dict:
+    py = ads_python()
+    if py is None:
+        raise ck.SimulationUnavailable("Keysight ADS not found: set HPEESOF_DIR to the ADS installation")
+    worker = Path(__file__).with_name("worker.py")
+    p = subprocess.run([str(py), str(worker)], input=json.dumps(request), capture_output=True, text=True,
+                       timeout=timeout)
+    tail = p.stdout.rsplit(MARK, 1)
+    if len(tail) != 2:
+        raise RuntimeError(f"the ADS worker gave no reply (exit {p.returncode}): {p.stderr[-2000:]}")
+    reply = json.loads(tail[1])
+    if not reply["ok"]:
+        raise RuntimeError(f"ADS: {reply['error']}")
+    return reply["result"]
+
+
+def _fmt(value: float, unit: str) -> str:
+    return f"{value:.9g} {unit}".strip()
+
+
+class AdsBackend:
+    name = "ads"
+
+    def __init__(self, project: Path):
+        self.project = Path(project)
+        cfg = config(project)
+        missing = [k for k in ("workspace", "library", "cell") if not cfg.get(k)]
+        if missing:
+            raise ValueError(f"{project}/adsflow.json: an ADS project needs {missing}")
+        ws = Path(cfg["workspace"])
+        self.workspace = ws if ws.is_absolute() else self.project / ws
+        self.library, self.cell = cfg["library"], cfg["cell"]
+
+    def _req(self, op: str, **kw) -> dict:
+        return {"op": op, "workspace": str(self.workspace), "library": self.library, "cell": self.cell} | kw
+
+    def _view(self, view: str) -> Path:
+        return self.workspace / self.library / self.cell / view
+
+    # ── the design (from disk: no licence needed) ──
+    def has_schematic(self) -> bool:
+        return self._view("schematic").is_dir()
+
+    def schematic_fingerprint(self) -> str | None:
+        return tree_hash(self._view("schematic"))
+
+    def board_fingerprint(self) -> str | None:
+        return tree_hash(self._view("layout"))
+
+    def board_laid_out(self) -> bool:
+        # UNVERIFIED: a layout view folder is taken to mean a laid-out board; confirm it is not
+        # created empty alongside the schematic.
+        return self._view("layout").is_dir()
+
+    # ── the design (through ADS) ──
+    def components(self) -> dict[str, Component]:
+        out = {}
+        for c in call_worker(self._req("read_schematic"))["components"]:
+            out[c["ref"]] = Component(c["ref"], c["value"], c["fields"],
+                                      [Pin(n, "", net) for n, net in c["pins"].items()], c["model"])
+        return out
+
+    def nets(self) -> dict[str, list[tuple[str, str]]]:
+        nets: dict[str, list[tuple[str, str]]] = {}
+        for c in self.components().values():
+            for p in c.pins:
+                if p.net:
+                    nets.setdefault(p.net, []).append((c.ref, p.number))
+        return nets
+
+    def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]]) -> dict:
+        pins: dict[str, dict[str, str]] = {c.ref: {p.number: p.net for p in c.pins if p.net} for c in components}
+        for ref, pin, net in wires:
+            if ref not in pins:
+                raise ValueError(f"wire to unknown component {ref}")
+            pins[ref][pin] = net
+        reqs = []
+        for c in components:
+            if ":" not in c.model:
+                raise ValueError(f"{c.ref}: give its ADS symbol as model 'library:cell'")
+            lib, cell = c.model.split(":", 1)
+            value_param = {"R": "R", "L": "L", "C": "C"}.get(cell) if lib == "ads_rflib" else None
+            reqs.append({"ref": c.ref, "value": c.value, "model": c.model, "fields": c.fields,
+                         "pins": pins[c.ref], "value_param": value_param})
+        call_worker(self._req("build_schematic", components=reqs))
+        return {"components": len(components), "nets": len({n for p in pins.values() for n in p.values()})}
+
+    def set_fields(self, ref: str, fields: dict[str, str]) -> None:
+        call_worker(self._req("set_fields", ref=ref, fields=fields))
+
+    # ── simulation ──
+    def transient(self, circuit: ck.Circuit, out_dir: Path) -> dict:
+        circuit.check()
+        placed, tran = render(circuit)
+        res = call_worker(self._req("transient", cell=f"{self.cell}_adsflow_tb", placed=placed, tran=tran,
+                                    out_dir=str(Path(out_dir) / "ads_transient")))
+        import numpy as np
+        data = dict(np.load(res["npz"]))
+        out = {"time": data.get("time", next(iter(data.values())))}
+        for k, v in data.items():                     # node columns are named after the wire labels
+            out[k.split(".")[0].lower()] = v           # UNVERIFIED: dataset column naming
+        return out
+
+
+def render(c: ck.Circuit) -> tuple[list[dict], dict]:
+    """The neutral circuit as ADS components: [{kind, name, model, pins, params}] plus the
+    transient controller. Pins are numbered as the ADS symbols number them (UNVERIFIED beyond
+    R, L, C)."""
+    placed = []
+
+    def put(kind, name, pins, values):
+        lib, cell, names, _ = COMPONENTS[kind]
+        params = {names[k]: (_fmt(v, UNITS.get(k, "")) if isinstance(v, (int, float)) else str(v))
+                  for k, v in values.items() if v is not None and k in names}
+        placed.append({"kind": kind, "name": name, "model": f"{lib}:{cell}", "pins": pins, "params": params})
+
+    for m in c.models:
+        put("DiodeModel", m.name, {}, {"i_s": m.i_s, "n": m.n, "r_s": m.r_s})
+    for e in c.elements:
+        two = {"1": e.n1, "2": e.n2} if hasattr(e, "n1") else {}
+        if isinstance(e, ck.R):
+            put("R", e.name, two, {"ohm": e.ohm})
+        elif isinstance(e, ck.L):
+            put("L", e.name, two, {"henry": e.henry, "ic_a": e.ic_a})
+        elif isinstance(e, ck.C):
+            put("C", e.name, two, {"farad": e.farad, "ic_v": e.ic_v})
+        elif isinstance(e, ck.VDC):
+            put("VDC", e.name, two, {"volt": e.volt})
+        elif isinstance(e, ck.VPulse):
+            put("VPulse", e.name, two, {k: getattr(e, k) for k in ("low", "high", "delay", "rise", "fall",
+                                                                   "width", "period")})
+        elif isinstance(e, ck.Diode):
+            put("Diode", e.name, {"1": e.anode, "2": e.cathode}, {"model": e.model})
+        elif isinstance(e, ck.Switch):
+            eq = f"_v1*({e.g_off:g} + min(max(_v2/{e.v_full:g}, 0), 1)/{e.r_on:.9g})"
+            put("Switch", e.name, {"1": e.n1, "2": e.n2, "3": e.ctrl, "4": "0"}, {"equation": eq})
+        else:
+            raise ValueError(f"no ADS rendering for {type(e).__name__}")
+    lib, cell, names, _ = COMPONENTS["Tran"]
+    t = c.tran
+    tran = {"name": "Tran1", "model": f"{lib}:{cell}",
+            "params": {names["stop"]: _fmt(t.stop, "s"), names["step"]: _fmt(t.max_step or t.step, "s")}}
+    return placed, tran
