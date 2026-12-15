@@ -38,6 +38,9 @@ def test_tools_refuse_work_before_its_gate(tmp_path):
     assert sch["nets"]["VOUT"] == [["L1", "2"], ["C1", "1"]]
     with pytest.raises(PermissionError, match="layout is not allowed yet"):
         tools.start_layout(p)
+    out = tools.verify(p, write_template=True)
+    assert Path(out["inputs"]).name == "buck_design.json"
+    assert tools.fetch_part_data("apply", project_dir=p)["inputs"] == out["inputs"]
     with pytest.raises(ValueError, match="action must be"):
         tools.fetch_part_data("teleport")
 

@@ -66,7 +66,10 @@ class Backend(Protocol):
     def set_fields(self, ref: str, fields: dict[str, str]) -> None: ...
 
     # ── simulation (stages 3 and 5) ──
-    def simulate(self, netlist: str, analysis: str, out_dir: Path) -> Waveforms: ...
+    def transient(self, circuit, out_dir: Path) -> dict:
+        """Run ``circuit`` (a ``core.circuit.Circuit``) and return {"time": array, node: array}.
+        Raises ``core.circuit.SimulationUnavailable`` when this machine cannot simulate."""
+        ...
 
 
 def config(project: str | Path) -> dict:

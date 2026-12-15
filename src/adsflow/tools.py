@@ -124,11 +124,13 @@ def set_part_fields(project_dir: str, ref: str, fields: dict) -> dict:
 
 def fetch_part_data(action: str, mpn: str = "", role: str = "", lcsc: str = "", url: str = "",
                     pdf_path: str = "", values: list | None = None, project_dir: str = "",
-                    refresh: bool = False) -> dict:
+                    iteration: int | None = None, overwrite: bool = False, refresh: bool = False) -> dict:
     """Manufacturer data per MPN in the user's cache. Actions:
     fetch (download the datasheet: mpn, role, optional lcsc/url/pdf_path),
     record (keep values only with a verbatim quote from the cited page: values [{field, value,
     page, quote, note}]), model (ESR/ESL/C from a vendor capacitor netlist),
+    apply (project_dir: copy every recorded value into iteration<N>/sim/inputs/buck_design.json
+    for the schematic parts with that MPN; sourced entries are kept unless ``overwrite``),
     status (what is recorded and missing: mpn, or project_dir for every schematic part)."""
     if action == "fetch":
         return partdata.fetch(mpn, role, lcsc or None, url or None, pdf_path or None, refresh)
@@ -140,9 +142,62 @@ def fetch_part_data(action: str, mpn: str = "", role: str = "", lcsc: str = "", 
         return partdata.model(mpn)
     if action == "status":
         if project_dir:
-            return partdata.project_parts(project_dir)
+            return {"parts": partdata.project_parts(project_dir), "cache": str(partdata.cache_root())}
         return partdata.part(mpn)
-    raise ValueError("action must be fetch, record, model or status")
+    if action == "apply":
+        return _apply_part_data(project_dir, iteration, overwrite)
+    raise ValueError("action must be fetch, record, model, apply or status")
+
+
+def _apply_part_data(project_dir: str, iteration: int | None, overwrite: bool) -> dict:
+    from .core import designnet, suites
+    from .core.project import Folders
+    backend = open_backend(project_dir)
+    if not backend.has_schematic():                    # check before anything is created
+        raise ValueError(f"no schematic in {project_dir}")
+    root = Path(project_dir)
+    F = Folders(root, iteration) if iteration else Folders.latest(root)
+    before_path = F.inputs / "buck_design.json"
+    before = json.loads(before_path.read_text(encoding="utf-8")) if before_path.is_file() else {}
+    path = suites.template(project_dir, "buck", iteration)             # also fills from the cache
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    partdata.fill_inputs(doc, designnet.load(backend).components, overwrite=overwrite)
+    Path(path).write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    # report every entry the step changed, whichever of the two fills made it
+    refs = doc.get("refs") or {}
+    sections = [(("ic",), refs.get("ic")), (("inductor",), refs.get("inductor"))] + \
+        [(("capacitors", r), r) for r in (doc.get("capacitors") or {})]
+    filled = {}
+    for keys, ref in sections:
+        new, old = doc, before
+        for k in keys:
+            new, old = (new.get(k) or {}), (old.get(k) or {})
+        changed = [k for k, v in new.items() if k != "mpn" and v != old.get(k) and v not in (None, "")
+                   and not (isinstance(v, dict) and v.get("value") is None)]
+        if changed:
+            filled[ref] = changed
+    return {"inputs": str(path), "filled": filled}
+
+
+# ── verification (stages 3 and 5) ──
+
+def verify(project_dir: str, circuit: str = "buck", iteration: int | None = None,
+           write_template: bool = False) -> dict:
+    """Run the standard verification of a circuit class ("buck") on the design: the same
+    checks, operating points, solver settings and charts for every design of that class.
+    Reads iteration<N>/sim/inputs/<circuit>_design.json (every value {value, unit, source}; null
+    = unknown) with the schematic (and the board, after layout) and the accepted specification;
+    writes iteration<N>/reports/<circuit>_verification.pdf. Switching checks run in ADS
+    Transient; where it cannot run they stay INCOMPLETE and say so. ``write_template``: only
+    write (or complete) the inputs file, pre-filled from the schematic and the specification.
+    Before layout this is the stage 3 schematic simulation; after layout, run it in a new
+    iteration for the stage 5 post-layout verification. Allowed from stage 2."""
+    from .core import suites
+    design.require_stage(project_dir, 2)
+    if write_template:
+        path = suites.template(project_dir, circuit, iteration)
+        return {"inputs": str(path), "next": "fill every null value with its source, then run without write_template"}
+    return suites.run(project_dir, circuit, iteration) | {"next": design.status(project_dir)["next"]}
 
 
 # ── layout (stage 4) ──
@@ -155,4 +210,4 @@ def start_layout(project_dir: str) -> dict:
 
 
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
-         design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, start_layout]
+         design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify, start_layout]

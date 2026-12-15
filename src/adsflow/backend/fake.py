@@ -104,10 +104,7 @@ class FakeBackend:
         self._save({"footprints": footprints}, "board")
 
     # ── simulation ──
-    def register_result(self, analysis: str, waves: Waveforms) -> None:
-        self._results[analysis] = waves
-
-    def simulate(self, netlist: str, analysis: str, out_dir: Path) -> Waveforms:
-        if analysis not in self._results:
-            raise RuntimeError(f"the fake backend does not simulate; register a result for {analysis!r} first")
-        return self._results[analysis]
+    def transient(self, circuit, out_dir: Path) -> dict:
+        from ..core.circuit import SimulationUnavailable
+        circuit.check()
+        raise SimulationUnavailable("the fake backend does not simulate: Keysight ADS Transient is needed")

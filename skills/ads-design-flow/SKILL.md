@@ -40,14 +40,16 @@ call it first when resuming a design and before any schematic or layout work.
 |---|---|---|
 | 1. Specification | `write_spec` | **user accepts** |
 | 2. Parts and schematic | size the circuit, choose parts, `write_part_selection` (draft), `build_schematic` with an MPN on every part | none |
-| 3. Schematic simulation | `fetch_part_data`, the standard suite on the schematic (ADS Transient/AC, ideal copper); fix every FAIL in the parts or schematic and re-run; then `write_schematic_review` | **user accepts the review** |
+| 3. Schematic simulation | `fetch_part_data` (fetch, record, model, apply), `verify` on the schematic (ADS Transient, ideal copper); fix every FAIL in the parts or schematic and re-run; then `write_schematic_review` | **user accepts the review** |
 | 4. Layout | `start_layout`, then ADS layout | none |
-| 5. Post-layout verification | the suite again in a new iteration with extracted parasitics (PIPro, Momentum); a FAIL is fixed in the layout | none |
+| 5. Post-layout verification | `verify` again in a new iteration with extracted parasitics (PIPro, Momentum); a FAIL is fixed in the layout | none |
 | 6. Manufacture | Gerber / ODB++ export | **explicit yes before ordering or uploading** |
 
-Not available yet: the standard suite on ADS (stage 3 verification), layout, extraction and
-export. Until they are, stop after stage 2 and tell the user which step is missing; never
-substitute a hand calculation for a suite check or write results by hand.
+`verify` runs the standard buck suite. Its closed-loop checks run on the converter model;
+its switching checks (ripple, efficiency, switch-node stress, input RMS current, model
+validation) need ADS Transient and stay INCOMPLETE, saying so, where ADS cannot run. Not
+available yet: layout, extraction and export. Never substitute a hand calculation for a suite
+check or write results by hand.
 
 ## The gates
 
@@ -110,8 +112,11 @@ library=..., cell=...)`.
 
 1. `fetch_part_data` per part: fetch, record values with verbatim quotes, `model` for vendor
    capacitor netlists.
-2. Run the standard suite on the schematic. Any FAIL blocks the layout: change the parts or
-   schematic and re-run in the next iteration until no FAIL remains.
+2. `verify(write_template=True)` writes `iteration<N>/sim/inputs/buck_design.json` with the
+   references and nets read from the schematic and the limits from the specification; fill
+   every null with its source (`fetch_part_data` "apply" copies the recorded values), then
+   `verify`. Any FAIL blocks the layout: change the parts or schematic and re-run in the next
+   iteration until no FAIL remains.
 3. Close what INCOMPLETE checks can be closed; the rest become open items.
 4. `write_schematic_review`, then **stop**: show the part table, the check table, the open
    items, and the PDF paths; ask the user to accept the review or ask for changes. On

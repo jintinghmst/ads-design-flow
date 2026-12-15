@@ -99,5 +99,9 @@ def test_fake_backend_reads_back_what_it_drew(tmp_path):
     _draw(fake, "SRN6045TA-220M")
     assert fake.nets() == {"SW": [("L1", "1")], "VOUT": [("L1", "2"), ("C1", "1")], "GND": [("C1", "2")]}
     assert fake.components()["L1"].fields["MPN"] == "SRN6045TA-220M"
-    with pytest.raises(RuntimeError, match="does not simulate"):
-        fake.simulate("", "tran", tmp_path)
+    from adsflow.core import buck as bk
+    from adsflow.core.circuit import SimulationUnavailable
+    tb = bk.BuckTestbench(24, 5, 1, 400e3, 22e-6, 0.096, [bk.CapBank(16e-6, 2, 0.002)], [bk.CapBank(4.5e-6, 2, 0.003)],
+                          0.1, 0.06)
+    with pytest.raises(SimulationUnavailable, match="ADS Transient is needed"):
+        tb.run(0.21, lambda c: fake.transient(c, tmp_path))
