@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -54,6 +55,55 @@ class Check:
             return None
         m = (self.limit - self.value) / abs(self.limit)
         return m if self.sense == "max" else -m
+
+
+def _ref_ranges(refs: list[str]) -> str:
+    """C1 C2 C3 C7 -> "C1-C3, C7"."""
+    groups: dict[str, list[int]] = {}
+    loose = []
+    for r in refs:
+        m = re.fullmatch(r"([A-Za-z]+)(\d+)", r)
+        (groups.setdefault(m.group(1), []).append(int(m.group(2))) if m else loose.append(r))
+    out = []
+    for pre, nums in sorted(groups.items()):
+        nums = sorted(set(nums))
+        start = prev = nums[0]
+        runs = []
+        for n in nums[1:] + [None]:
+            if n != prev + 1:
+                runs.append(f"{pre}{start}" if start == prev else f"{pre}{start}-{pre}{prev}")
+                start = n
+            prev = n
+        out += runs
+    return ", ".join(out + sorted(loose))
+
+
+def condense(items) -> list[str]:
+    """Collapse per-part repetition into one line per kind.
+
+    "C1 ESR; C1 ESL; C2 ESR; C2 ESL; ..." over forty capacitors is four hundred entries that
+    say one thing: no capacitor has measured ESR or ESL. The reader needs the kind and the
+    count, not the enumeration -- which stays in the JSON for anything that wants it."""
+    by_kind: dict[str, list[str]] = {}
+    bare: list[str] = []
+    for raw in items:
+        t = str(raw).strip()
+        # "<design> (C29 = 22 uF)": one part's schematic value
+        m2 = re.match(r"^(.+?)\s*\(([A-Za-z]{1,3}\d+)\s*=[^)]*\)$", t)
+        if m2:
+            by_kind.setdefault(f"{m2.group(1)} component value", []).append(m2.group(2))
+            continue
+        m = re.match(r"^([A-Za-z]{1,3}\d+)\s+(.+)$", t)
+        if m:
+            by_kind.setdefault(m.group(2), []).append(m.group(1))
+        else:
+            bare.append(t)
+    out = list(dict.fromkeys(bare))
+    for kind, refs in by_kind.items():
+        refs = sorted(set(refs))
+        out.append(f"{kind} — {len(refs)} part{'s' if len(refs) > 1 else ''} "
+                   f"({_ref_ranges(refs)})" if len(refs) > 1 else f"{refs[0]} {kind}")
+    return out
 
 
 MET, MET_MODEL, NOT_MET, NOT_ASSESSED = ("Met", "Met on the model", "Not met", "Not assessed")
@@ -192,6 +242,12 @@ class Report:
             m = c.margin
             return "--" if m is None else f"{m * 100:+.1f}%"
 
+        def summarise(items, cap=6) -> str:
+            kinds = condense(items)
+            if len(kinds) <= cap:
+                return "; ".join(kinds)
+            return "; ".join(kinds[:cap]) + f"; and {len(kinds) - cap} more (section 6)"
+
         def basis(c) -> str:
             n = len(c.assumptions)
             return "datasheet values" if not n else f"{n} assumed input{'s' if n > 1 else ''}"
@@ -267,8 +323,8 @@ class Report:
                                 ("Result", f"{c.result} ({verdict})"),
                                 ("Margin", margin_of(c) if c.margin is not None else ""),
                                 ("How this number was computed", c.method),
-                                ("Inputs with a source", "; ".join(c.sources)),
-                                ("Inputs assumed", "; ".join(c.assumptions)),
+                                ("Inputs with a source", summarise(c.sources)),
+                                ("Inputs assumed", summarise(c.assumptions)),
                                 ("What would settle it", c.to_complete),
                                 ("What moves the number", c.lever),
                                 ("Depends on the layout", "yes" if c.layout else "")):
@@ -293,7 +349,25 @@ class Report:
                     lines.append(f"- **{c.name}**: {c.to_complete}")
             lines.append("")
 
-        lines += ["## 6. Limitations", "",
+        prov: dict[str, dict] = {}
+        for n, c in enumerate(self.checks, 1):
+            for kind in condense(c.sources):
+                prov.setdefault(kind, {"p": "sourced", "ids": set()})["ids"].add(n)
+            for kind in condense(c.assumptions):
+                prov.setdefault(kind, {"p": "assumed", "ids": set()})["ids"].add(n)
+        if prov:
+            lines += ["## 6. Where every input came from", "",
+                      "Section 4 names each requirement's inputs by kind; this is the full list, "
+                      "once. An *assumed* input is a number nobody has measured or published for "
+                      "this part, so any result resting on one is a prediction.", "",
+                      "| Input | Provenance | Requirements using it |", "|---|---|---|"]
+            for kind in sorted(prov, key=lambda k: (prov[k]["p"] != "sourced", k.lower())):
+                e = prov[kind]
+                mark = "sourced" if e["p"] == "sourced" else "**assumed**"
+                lines.append(f"| {cell(kind)} | {mark} | {len(e['ids'])} of {len(self.checks)} |")
+            lines.append("")
+
+        lines += ["## 7. Limitations", "",
                   "- These are simulated results. Nothing here has been measured on hardware.",
                   "- A requirement marked *Met on the model* is a prediction. It becomes "
                   "evidence only when the inputs under it are sourced and the design is tested.",
@@ -304,7 +378,7 @@ class Report:
 
         rest = [(t, path) for t, path in self.figures if path not in shown]
         if rest:
-            lines += ["## 7. Further figures", ""]
+            lines += ["## 8. Further figures", ""]
             for title, path in rest:
                 shown[path] = (len(shown) + 1, 0)
                 lines += [f"![{title}]({path})", ""]
