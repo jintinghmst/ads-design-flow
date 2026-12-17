@@ -56,6 +56,23 @@ class Check:
         return m if self.sense == "max" else -m
 
 
+MET, MET_MODEL, NOT_MET, NOT_ASSESSED = ("Met", "Met on the model", "Not met", "Not assessed")
+
+
+def outcome(check) -> str:
+    """Plain-language answer to the only question a reader has: can the design meet this?
+
+    PASS/FAIL/INCOMPLETE are kept in the data because the gates key off them, but they are a
+    poor thing to put in front of a person: "INCOMPLETE" says nothing about whether the design
+    works. These four say it directly, and keep the distinction that matters -- whether the
+    number resting under a "yes" came from a datasheet or from an assumption."""
+    if check.meets is None:
+        return NOT_ASSESSED
+    if not check.meets:
+        return NOT_MET
+    return MET if check.status == PASS else MET_MODEL
+
+
 def judge(ok: bool, assumed: bool) -> str:
     """Status for a numeric comparison; an assumed input caps it at INCOMPLETE."""
     if assumed:
@@ -127,6 +144,10 @@ class Report:
     # written relative to the report so the folder can be moved as a whole
     figures: list[tuple[str, str]] = field(default_factory=list)
     summary_figure: str = ""      # the chart of all checks against their limits (set by ``write``)
+    # measured data worth tabulating rather than only plotting, as a test report does:
+    # [{"title", "columns": [..], "rows": [[..], ..], "note"}]
+    tables: list[dict] = field(default_factory=list)
+    conditions: list[tuple[str, str]] = field(default_factory=list)   # (parameter, value)
 
     def add(self, check: Check) -> Check:
         self.checks.append(check)
@@ -157,55 +178,133 @@ class Report:
         return [c.name for c in self.checks if not c.figures]
 
     def to_markdown(self) -> str:
-        """Summary first (verdict, table of checks, the chart of checks against their limits,
-        general notes), then one section per test with its method, inputs and graphs."""
+        """A test report: what was measured, under what conditions, against which requirement,
+        and whether the design meets it.
+
+        Laid out the way a bench test report is: the conditions first, then the measurements
+        with their numbers, then an explicit statement of which requirements the design meets
+        and which it does not, then the detail. A reader should be able to answer "does this
+        work?" from the first page without learning what INCOMPLETE means."""
         def cell(text) -> str:                      # a "|" in a value must not split the row
             return str(text).replace("|", "\\|").replace("\n", " ")
 
-        counts = {s: sum(c.status == s for c in self.checks) for s in (PASS, FAIL, INCOMPLETE)}
-        lines = [f"# {self.title}", "", f"Design: `{self.design}`  ", f"Date: {date.today()}", "",
-                 "## Summary", "", f"**Overall verdict: {self.verdict}**  ",
-                 f"{len(self.checks)} checks: {counts[PASS]} **PASS**, {counts[FAIL]} **FAIL**, "
-                 f"{counts[INCOMPLETE]} **INCOMPLETE**", "",
-                 "| # | Check | Requirement | Result | Meets | Status |", "|---|---|---|---|---|---|"]
-        for i, c in enumerate(self.checks, 1):
-            meets = {True: "yes", False: "**no**", None: "–"}[c.meets]
-            tag = " (layout)" if c.layout else ""
-            lines.append(f"| {i} | {cell(c.name)}{tag} | {cell(c.requirement)} | {cell(c.result)} | {meets} | "
-                         f"**{c.status}** |")
+        def margin_of(c) -> str:
+            m = c.margin
+            return "--" if m is None else f"{m * 100:+.1f}%"
+
+        def basis(c) -> str:
+            n = len(c.assumptions)
+            return "datasheet values" if not n else f"{n} assumed input{'s' if n > 1 else ''}"
+
+        groups: dict[str, list] = {k: [] for k in (MET, MET_MODEL, NOT_MET, NOT_ASSESSED)}
+        for c in self.checks:
+            groups[outcome(c)].append(c)
+
+        lines = [f"# {self.title}", "", f"Design: `{self.design}`  ",
+                 f"Date: {date.today()}  ", f"Requirements examined: {len(self.checks)}", "",
+                 "*Every number and every figure in this report is computed from a circuit "
+                 "model. Nothing here has been measured on hardware, and no result is "
+                 "evidence of what a built board will do.*", "",
+                 "## 1. Outcome", ""]
+
+        # the headline, in words
+        tally = [(k, len(v)) for k, v in groups.items() if v]
+        lines += ["| Outcome | Count | Meaning |", "|---|---|---|"]
+        meaning = {
+            MET: "inside the limit, and every input behind the number is sourced",
+            MET_MODEL: "inside the limit, but the number rests on assumed inputs",
+            NOT_MET: "outside the limit as modelled",
+            NOT_ASSESSED: "no numeric comparison was possible",
+        }
+        for k, n in tally:
+            lines.append(f"| **{k}** | {n} | {meaning[k]} |")
         lines.append("")
-        shown: dict[str, tuple[int, int]] = {}          # figure path -> (figure number, test number)
+        if groups[NOT_MET]:
+            lines += ["**Requirements the design does not meet as it stands:** "
+                      + "; ".join(f"{c.name} ({margin_of(c)})" for c in groups[NOT_MET]), ""]
+        if groups[MET_MODEL]:
+            lines += [f"**{len(groups[MET_MODEL])} further requirements are met only on the model.** "
+                      "Those results are predictions, not evidence: the inputs behind them are "
+                      "assumptions rather than datasheet or measured values. Section 5 lists "
+                      "what each one would need.", ""]
+
+        if self.conditions:
+            lines += ["## 2. Model and conditions", "", "| Parameter | Value |", "|---|---|"]
+            lines += [f"| {cell(k)} | {cell(v)} |" for k, v in self.conditions]
+            lines.append("")
+
+        lines += ["## 3. Modelled results", "",
+                  "| # | Requirement | Limit | Modelled result | Margin | Outcome | Rests on |",
+                  "|---|---|---|---|---|---|---|"]
+        for i, c in enumerate(self.checks, 1):
+            tag = " *(needs the layout)*" if c.layout else ""
+            lines.append(f"| {i} | {cell(c.name)}{tag} | {cell(c.requirement)} | {cell(c.result)} | "
+                         f"{margin_of(c)} | **{outcome(c)}** | {basis(c)} |")
+        lines.append("")
+        shown: dict[str, tuple[int, int]] = {}      # figure path -> (figure number, test number)
         if self.summary_figure:
             lines += [f"![{SUMMARY_TITLE}]({self.summary_figure})", ""]
             shown[self.summary_figure] = (1, 0)
-        if self.notes:
-            lines += ["### General notes and assumptions", ""] + [f"- {n}" for n in self.notes] + [""]
-        if self.ungraphed:
-            lines += [f"Checks without a graph of their own: {'; '.join(self.ungraphed)}.", ""]
 
-        lines += ["## Results by test", ""]
+        for t in self.tables:
+            lines += [f"### {t.get('title', 'Data')}", ""]
+            lines += ["| " + " | ".join(cell(h) for h in t["columns"]) + " |",
+                      "|" + "---|" * len(t["columns"])]
+            lines += ["| " + " | ".join(cell(v) for v in row) + " |" for row in t["rows"]]
+            lines.append("")
+            if t.get("note"):
+                lines += [t["note"], ""]
+
+        if self.notes:
+            lines += ["### Notes", ""] + [f"- {n}" for n in self.notes] + [""]
+
+        lines += ["## 4. Detail by requirement", ""]
         for i, c in enumerate(self.checks, 1):
-            lines += [f"### {i}. {c.name}: **{c.status}**", ""]
-            meets = {True: "meets the limit", False: "**misses the limit**", None: "no numeric comparison"}[c.meets]
-            for label, text in (("Requirement", c.requirement), ("Result", f"{c.result} ({meets})"),
-                                ("Method", c.method), ("Sources", "; ".join(c.sources)),
-                                ("Assumptions", "; ".join(c.assumptions) or "none"),
-                                ("To complete", c.to_complete), ("Lever", c.lever),
+            lines += [f"### 4.{i} {c.name} — {outcome(c)}", ""]
+            verdict = {True: "inside the limit", False: "**outside the limit**",
+                       None: "no numeric comparison"}[c.meets]
+            for label, text in (("Requirement", c.requirement),
+                                ("Result", f"{c.result} ({verdict})"),
+                                ("Margin", margin_of(c) if c.margin is not None else ""),
+                                ("How this number was computed", c.method),
+                                ("Inputs with a source", "; ".join(c.sources)),
+                                ("Inputs assumed", "; ".join(c.assumptions)),
+                                ("What would settle it", c.to_complete),
+                                ("What moves the number", c.lever),
                                 ("Depends on the layout", "yes" if c.layout else "")):
                 if text:
                     lines.append(f"- **{label}:** {text}")
             lines.append("")
             for f in c.figures:
                 if f["path"] in shown:
-                    n, t = shown[f["path"]]
-                    where = f"shown under test {t}" if t else "in the summary"
-                    lines += [f"Graph: Figure {n}, {where}.", ""]
+                    n, t_ = shown[f["path"]]
+                    lines += [f"Figure {n}" + (f", under 4.{t_}." if t_ else ", above."), ""]
                 else:
                     shown[f["path"]] = (len(shown) + 1, i)
                     lines += [f"![{f['title']}]({f['path']})", ""]
-        rest = [(t, p) for t, p in self.figures if p not in shown]
+
+        if groups[NOT_MET] or groups[MET_MODEL] or groups[NOT_ASSESSED]:
+            lines += ["## 5. What would change these answers", ""]
+            for c in groups[NOT_MET]:
+                lines.append(f"- **{c.name}** misses by {margin_of(c)}."
+                             + (f" {c.lever}" if c.lever else ""))
+            for c in groups[NOT_ASSESSED] + groups[MET_MODEL]:
+                if c.to_complete:
+                    lines.append(f"- **{c.name}**: {c.to_complete}")
+            lines.append("")
+
+        lines += ["## 6. Limitations", "",
+                  "- These are simulated results. Nothing here has been measured on hardware.",
+                  "- A requirement marked *Met on the model* is a prediction. It becomes "
+                  "evidence only when the inputs under it are sourced and the design is tested.",
+                  "- A requirement marked *Not met* misses as modelled; confirm the inputs "
+                  "before redesigning around it.", ""]
+        if self.ungraphed:
+            lines += [f"- No graph of its own: {'; '.join(self.ungraphed)}.", ""]
+
+        rest = [(t, path) for t, path in self.figures if path not in shown]
         if rest:
-            lines += ["## Further figures", ""]
+            lines += ["## 7. Further figures", ""]
             for title, path in rest:
                 shown[path] = (len(shown) + 1, 0)
                 lines += [f"![{title}]({path})", ""]
