@@ -32,6 +32,7 @@ def _de():
 def _workspace(req: dict):
     de, _ = _de()
     path = Path(req["workspace"])
+    _dedupe_lib_defs(path)
     if de.workspace_is_open():
         ws = de.active_workspace()
         if Path(ws.path) == path:
@@ -44,11 +45,43 @@ def _workspace(req: dict):
     return de.open_workspace(path)
 
 
+def _dedupe_lib_defs(workspace: Path) -> int:
+    """Drop repeated DEFINE lines from a workspace's lib.defs.
+
+    ADS reads every DEFINE and complains once per duplicate ("The libDef object of the name X
+    already exists in the list") before it will open the workspace. Earlier versions of
+    ``_library`` appended one each time the library folder was missing but its definition was
+    not, so a workspace rebuilt a few times greets its owner with a stack of parser errors.
+    Repaired here rather than left for them to edit by hand."""
+    f = workspace / "lib.defs"
+    if not f.is_file():
+        return 0
+    seen, out, dropped = set(), [], 0
+    for line in f.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        key = (parts[0], parts[1]) if len(parts) > 1 and parts[0] in ("DEFINE", "ASSIGN") else None
+        if key is not None and key in seen:
+            dropped += 1
+            continue
+        if key is not None:
+            seen.add(key)
+        out.append(line)
+    if dropped:
+        f.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return dropped
+
+
 def _library(req: dict, ws):
+    """The project's library, created and registered once.
+
+    The folder and the lib.defs entry are separate things: deleting the folder leaves the
+    definition behind, so registering on "folder missing" adds a second definition of the same
+    library. The definition is what decides."""
     de, _ = _de()
     lib, path = req["library"], Path(req["workspace"]) / req["library"]
     if not path.exists():
         de.create_new_library(lib, path)
+    if lib not in ws.library_names:
         ws.add_library(lib, path, de.LibraryMode.SHARED)
     return lib
 
@@ -105,6 +138,187 @@ def _set_prop(inst, key: str, value: str):
         de.db.StringProp.create(inst, key, value)
 
 
+# ── drawing the sheet ────────────────────────────────────────────────────────
+# After Konnect's schematic wiring (crates/konnect-core/src/tools/sch_wiring.rs): wires are
+# always axis-aligned, endpoints sit on the grid, and two pins are joined by a straight run
+# when they share a row or a column and by an L through the corner otherwise. Two things
+# Konnect must do are not needed here: KiCad's format wants an explicit junction dot wherever
+# a wire ends in the middle of another, and ADS's connectivity engine infers that from the
+# geometry (checked on ADS 2026, a three-pin T joins without a dot); and KiCad names a net by
+# a label on the wire, where ADS does too but needs only one label per net rather than one per
+# pin.
+
+GRID = 0.25            # every pin of every ADS symbol examined sits on a 0.25 multiple
+TOL = 1e-6
+WIRE_FANOUT_MAX = 4    # above this a net is a rail: labels read better than a wire across the sheet
+WIRE_MAX_SPAN = 22.0   # and so does a long haul: past this, two pins are joined by name, not by wire
+RAIL_TRUNK_GAP = 9.0   # along a trunk, a wider gap than this starts a separate trunk
+TRUNK_OFFSETS = (1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5)
+
+
+def _runs(vals, gap):
+    """Split sorted values into runs with no gap wider than ``gap``."""
+    out, cur = [], []
+    for v in vals:
+        if cur and v - cur[-1] > gap:
+            out.append(cur)
+            cur = []
+        cur.append(v)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _rail_groups(points, gap=RAIL_TRUNK_GAP):
+    """Group a rail's pins into collinear runs that one trunk wire can serve.
+
+    Returns ``([(horizontal, members), ...], leftovers)``. A capacitor bank laid out in rows
+    gives one horizontal trunk per row, which is how a person draws it: a rail across the bank
+    and a tick down to each part, named once -- not a separate label on all twenty-four."""
+    by_row, by_col = {}, {}
+    for _, (x, y) in points:
+        by_row.setdefault(round(y, 6), []).append((x, y))
+        by_col.setdefault(round(x, 6), []).append((x, y))
+
+    def collect(groups, horizontal):
+        out = []
+        for pts in groups.values():
+            key = (lambda p: p[0]) if horizontal else (lambda p: p[1])
+            pts = sorted(pts, key=key)
+            for run in _runs([key(q) for q in pts], gap):
+                members = [q for q in pts if key(q) in run]
+                if len(members) >= 2:
+                    out.append((horizontal, members))
+        return out
+
+    rows, cols = collect(by_row, True), collect(by_col, False)
+    best = rows if sum(len(m) for _, m in rows) >= sum(len(m) for _, m in cols) else cols
+    covered = {(round(x, 6), round(y, 6)) for _, m in best for x, y in m}
+    rest = [pt for _, pt in points if (round(pt[0], 6), round(pt[1], 6)) not in covered]
+    return best, rest
+
+
+def _snap(v: float, grid: float = GRID) -> float:
+    return round(v / grid) * grid
+
+
+def _on_segment(px, py, x1, y1, x2, y2) -> bool:
+    """Is (px, py) on the axis-aligned segment, endpoints excluded? Konnect's point_on_segment,
+    which its junction search uses; here it is used to keep a wire off other pins."""
+    if abs(x1 - x2) < TOL:
+        return abs(px - x1) < TOL and min(y1, y2) - TOL < py < max(y1, y2) + TOL             and not (abs(py - y1) < TOL or abs(py - y2) < TOL)
+    if abs(y1 - y2) < TOL:
+        return abs(py - y1) < TOL and min(x1, x2) - TOL < px < max(x1, x2) + TOL             and not (abs(px - x1) < TOL or abs(px - x2) < TOL)
+    return False
+
+
+def _span(s):
+    (x1, y1), (x2, y2) = s
+    return (min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2))
+
+
+def _seg_conflict(s1, s2) -> bool:
+    """Do two wire segments join in ADS? Crossing does not (checked on ADS 2026: an X of two
+    wires leaves two nets), but a T does, and so does running along the same line. So a
+    conflict is an endpoint of one lying on the other, or an overlap of two collinear runs."""
+    for a, b in ((s1, s2), (s2, s1)):
+        for px, py in a:
+            if _on_segment(px, py, b[0][0], b[0][1], b[1][0], b[1][1]):
+                return True
+            if (abs(px - b[0][0]) < TOL and abs(py - b[0][1]) < TOL) or                     (abs(px - b[1][0]) < TOL and abs(py - b[1][1]) < TOL):
+                return True
+    ax1, ax2, ay1, ay2 = _span(s1)
+    bx1, bx2, by1, by2 = _span(s2)
+    if abs(ax1 - ax2) < TOL and abs(bx1 - bx2) < TOL and abs(ax1 - bx1) < TOL:
+        return ay1 < by2 - TOL and by1 < ay2 - TOL          # collinear vertical overlap
+    if abs(ay1 - ay2) < TOL and abs(by1 - by2) < TOL and abs(ay1 - by1) < TOL:
+        return ax1 < bx2 - TOL and bx1 < ax2 - TOL          # collinear horizontal overlap
+    return False
+
+
+def _conflicts(poly: list, drawn: list) -> bool:
+    segs = list(zip(poly, poly[1:]))
+    return any(_seg_conflict(s1, s2) for s1 in segs for s2 in drawn)
+
+
+def _touches(poly: list, avoid: list) -> bool:
+    """Does this route run over, or turn on, a pin that is not on its own net?
+
+    Both cases join that pin to this net in ADS. The corner matters as much as the run: a
+    corner is the endpoint of the two segments that meet there, so a test that only asks
+    whether a point lies strictly inside a segment never sees it, and the wire silently
+    collects whatever the L turns on. The route's own two ends are its pins, so they are not
+    checked."""
+    corners = poly[1:-1]
+    for px, py in avoid:
+        for vx, vy in corners:
+            if abs(px - vx) < TOL and abs(py - vy) < TOL:
+                return True
+        for (x1, y1), (x2, y2) in zip(poly, poly[1:]):
+            if _on_segment(px, py, x1, y1, x2, y2):
+                return True
+    return False
+
+
+def _route(a: tuple[float, float], b: tuple[float, float], avoid: list = (),
+           drawn: list = ()) -> list:
+    """Konnect's route_between -- a straight run when the points share a row or a column,
+    otherwise an L -- with one addition it does not need and ADS does.
+
+    KiCad connects only what the file says is connected, so Konnect can route its single L and
+    let ERC complain about anything it crosses. ADS derives connectivity from the geometry, so
+    a wire that merely touches another pin silently joins that pin to this net. The L is
+    therefore tried both ways round, and then a Z, and the first route that touches no foreign
+    pin wins. Where every candidate touches something, the first is returned rather than
+    nothing: a wrong wire is visible and fixable, a missing one is not."""
+    # The two ends are pins and are used exactly as given. Snapping them moves the wire off
+    # the pin it is meant to reach -- by 0.05 if the symbol's lead length is not a grid
+    # multiple -- and ADS then sees a wire that touches nothing. Only the free corners are
+    # snapped.
+    ax, ay = a
+    bx, by = b
+    mid_x, mid_y = _snap((ax + bx) / 2), _snap((ay + by) / 2)
+    candidates = []
+    if abs(ax - bx) < TOL or abs(ay - by) < TOL:
+        # The straight run is the nicest route and the easiest to get wrong: two pins in one
+        # column of a symbol have that symbol's other pins between them, and a run straight
+        # down the column collects every one. It is a candidate like any other, not a shortcut
+        # past the check.
+        candidates.append([(ax, ay), (bx, by)])
+    else:
+        candidates += [[(ax, ay), (bx, ay), (bx, by)],         # horizontal first (Konnect's L)
+                       [(ax, ay), (ax, by), (bx, by)],         # vertical first
+                       [(ax, ay), (mid_x, ay), (mid_x, by), (bx, by)],
+                       [(ax, ay), (ax, mid_y), (bx, mid_y), (bx, by)]]
+    for d in (1.0, -1.0, 2.0, -2.0, 3.0, -3.0):                # detour around what is in the way
+        candidates.append([(ax, ay), (ax + d, ay), (ax + d, by), (bx, by)])
+        candidates.append([(ax, ay), (ax, ay + d), (bx, ay + d), (bx, by)])
+    avoid, drawn = list(avoid), list(drawn)
+    for poly in candidates:
+        if not _touches(poly, avoid) and not _conflicts(poly, drawn):
+            return poly
+    return None          # nothing clean: the caller labels the net instead of drawing a short
+
+
+def _chain(points: list[tuple[str, tuple[float, float]]]) -> list[tuple[int, int]]:
+    """The order to wire a net's pins in: start at the leftmost and take the nearest unvisited
+    pin each time. A net drawn as a chain of short hops reads as one node; the same pins wired
+    back to a single pin read as a star of long diagonals."""
+    if len(points) < 2:
+        return []
+    remaining = list(range(len(points)))
+    start = min(remaining, key=lambda i: (points[i][1][0], points[i][1][1]))
+    remaining.remove(start)
+    order, here = [], start
+    while remaining:
+        nxt = min(remaining, key=lambda i: abs(points[i][1][0] - points[here][1][0])
+                  + abs(points[i][1][1] - points[here][1][1]))
+        remaining.remove(nxt)
+        order.append((here, nxt))
+        here = nxt
+    return order
+
+
 def _stubs(inst, stub: float) -> tuple[float, float, float]:
     """Where a pin's stub wire may go: the centre of the symbol's pins and how far a stub may
     reach. A stub must leave the symbol outward and stop short of the nearest other pin --
@@ -146,25 +360,295 @@ def _connect(design, inst, pins: dict[str, str], stub: float = 0.5):
                 wire.add_wire_label(net)
 
 
+def _pin_points(inst) -> dict[str, tuple[float, float]]:
+    out = {}
+    for term in inst.inst_terms:
+        key = str(term.term_number) if term.is_numbered else term.term_name
+        for pin in term.inst_pins:
+            out[key] = _xy(pin.snap_point)
+    return out
+
+
+def _draw_nets(design, components: list[dict], placed: dict) -> dict:
+    """Draw every net the way a reader needs to see it, not the way that is quickest to emit.
+
+    A ground net ends on a GROUND symbol at each pin, which is what the symbol is for. A net on
+    more than ``WIRE_FANOUT_MAX`` pins is a rail: it gets a labelled stub at each pin, because a
+    wire chained across the whole sheet between thirty output capacitors is noise, not
+    information. Everything else -- the local nets that are the actual circuit -- is wired pin
+    to pin and labelled once, so the net has a name and the eye can follow it."""
+    _, db_uu = _de()
+    pins_of = {ref: _pin_points(inst) for ref, inst in placed.items()}
+    nets: dict[str, list[tuple[str, tuple[float, float]]]] = {}
+    for c in components:
+        for key, net in (c.get("pins") or {}).items():
+            pt = pins_of.get(c["ref"], {}).get(str(key))
+            if net and pt is not None:
+                nets.setdefault(net, []).append((f"{c['ref']}.{key}", pt))
+    all_pins = [(ref, pt) for ref, pts in pins_of.items() for pt in pts.values()]
+    # Two parts placed on top of each other share pin points, which joins their nets and
+    # defeats every label on them. It is a placement mistake, so say so instead of drawing it.
+    seen: dict[tuple, str] = {}
+    for ref, (x, y) in all_pins:
+        key = (round(x, 6), round(y, 6))
+        if key in seen and seen[key] != ref:
+            raise ValueError(f"{seen[key]} and {ref} overlap: both have a pin at "
+                             f"({x:g}, {y:g}). Move one of them.")
+        seen[key] = ref
+    counts = {"wired_nets": 0, "labelled_nets": 0, "ground_nets": 0, "wires": 0}
+
+    # Decide what each net is before drawing any of it. A ground or rail stub ends in a wire
+    # endpoint that is not a pin, and a routed wire that runs onto one joins those nets just as
+    # surely as touching the pin would, so the stubs have to be known before the routing starts.
+    kind, stub_ends = {}, []
+    for net, points in nets.items():
+        if net in GROUND_NETS:
+            kind[net] = "ground"
+        elif len(points) > WIRE_FANOUT_MAX or len(points) == 1:
+            kind[net] = "label"
+        else:
+            # A wire is worth drawing when it shows a local connection. Dragged across the
+            # sheet it shows nothing and crosses everything, which is why schematics name
+            # distant nets instead of drawing them.
+            span = max(abs(a[0] - b[0]) + abs(a[1] - b[1])
+                       for _, a in points for _, b in points)
+            kind[net] = "wire" if span <= WIRE_MAX_SPAN else "label"
+
+    drawn_segs: list = []
+    crowded: list = []
+
+    def stub(x, y, dy, label=None, avoid=(), symbol=None):
+        """A labelled stub off a pin, or a ground symbol on one.
+
+        Short as it is, a stub is still a wire: if it ends on another net's pin or wire, ADS
+        joins them. It is tried in four directions at several lengths, preferring the one asked
+        for. When every one of them would touch something the stub is **not drawn**: the pin is
+        left unconnected and reported. An unconnected pin is wrong and visible; a stub that
+        silently joins two nets is wrong and invisible."""
+        first = (x, y + dy)
+        for length in (abs(dy), abs(dy) * 2, abs(dy) * 3, abs(dy) * 4):
+            for dx_, dy_ in ((0.0, dy / abs(dy)), (0.0, -dy / abs(dy)), (-1.0, 0.0), (1.0, 0.0)):
+                # the pin's own coordinate is kept on the axis the stub leaves along, so the
+                # stub stays axis-aligned and starts on the pin
+                trial = (x + dx_ * length, y + dy_ * length)
+                if abs(trial[0] - x) < TOL and abs(trial[1] - y) < TOL:
+                    continue
+                poly = [(x, y), trial]
+                if not _touches(poly, list(avoid)) and not _conflicts(poly, drawn_segs):
+                    wire = design.add_wire(poly)
+                    drawn_segs.append(((x, y), trial))
+                    stub_ends.append(trial)
+                    if label:
+                        wire.add_wire_label(label)
+                    if symbol:
+                        design.add_instance(db_uu.LCVName("ads_rflib", symbol, "symbol"),
+                                            trial, angle=-90)
+                    return trial
+        crowded.append({"net": label or "GND", "at": [x, y]})
+        return first
+
+    def trunk(members, horizontal, label=None, avoid=(), symbol=None):
+        """One wire serving a row of pins, with a short tick from each, named once.
+
+        This is what a drawn schematic does with a capacitor bank, and the reason a sheet reads
+        as a circuit rather than as a field of separate parts. The offsets are tried in order
+        and the first one whose trunk and ticks touch nothing else is kept; if none is clean the
+        caller falls back to individual stubs, which are never wrong, only ugly."""
+        xs = [q[0] for q in members]
+        ys = [q[1] for q in members]
+        for d in TRUNK_OFFSETS:
+            if horizontal:
+                ty = ys[0] + d
+                line = [(min(xs), ty), (max(xs), ty)]
+                ticks = [[(x, y), (x, ty)] for x, y in members]
+            else:
+                tx = xs[0] + d
+                line = [(tx, min(ys)), (tx, max(ys))]
+                ticks = [[(x, y), (tx, y)] for x, y in members]
+            ticks = [t for t in ticks if abs(t[0][0] - t[1][0]) > TOL or abs(t[0][1] - t[1][1]) > TOL]
+            polys = [line] + ticks
+            if all(not _touches(q, list(avoid)) and not _conflicts(q, drawn_segs) for q in polys):
+                wire = design.add_wire(line)
+                drawn_segs.append((line[0], line[1]))
+                stub_ends.extend(line)
+                for t in ticks:
+                    design.add_wire(t)
+                    drawn_segs.append((t[0], t[1]))
+                if label:
+                    wire.add_wire_label(label)
+                if symbol:
+                    design.add_instance(db_uu.LCVName("ads_rflib", symbol, "symbol"),
+                                        line[0], angle=-90)
+                return True
+        return False
+
+    # first pass: the nets drawn as symbols and labels, so their wires are on the sheet (and in
+    # drawn_segs) before anything is routed through where they are
+    for net, points in nets.items():
+        if kind[net] not in ("ground", "label"):
+            continue
+        is_gnd = kind[net] == "ground"
+        mine = {(round(x, 6), round(y, 6)) for _, (x, y) in points}
+        others = [pt for _, pt in all_pins if (round(pt[0], 6), round(pt[1], 6)) not in mine]
+        groups, rest = _rail_groups(points)
+        for horizontal, members in groups:
+            if trunk(members, horizontal, None if is_gnd else net, others,
+                     symbol="GROUND" if is_gnd else None):
+                counts["trunks"] = counts.get("trunks", 0) + 1
+            else:
+                rest.extend(members)                  # no clean trunk: tick them individually
+        for (x, y) in rest:
+            stub(x, y, -0.5 if is_gnd else 0.5, None if is_gnd else net, others,
+                 symbol="GROUND" if is_gnd else None)
+        counts["loose_stubs"] = counts.get("loose_stubs", 0) + len(rest)
+        counts["ground_nets" if is_gnd else "labelled_nets"] += 1
+
+    # second pass: the local nets, routed around every pin and every wire already there
+    for net, points in nets.items():
+        if kind[net] != "wire":
+            continue
+        mine = {(round(x, 6), round(y, 6)) for _, (x, y) in points}
+        avoid = [pt for _, pt in all_pins if (round(pt[0], 6), round(pt[1], 6)) not in mine]
+        avoid += [pt for pt in stub_ends if (round(pt[0], 6), round(pt[1], 6)) not in mine]
+        routes, here = [], list(drawn_segs)
+        for i, j in _chain(points):
+            r = _route(points[i][1], points[j][1], avoid, here)
+            routes.append(r)
+            if r:
+                here = here + list(zip(r, r[1:]))      # later hops avoid the earlier ones too
+        if any(r is None for r in routes):
+            # Some pair cannot be reached without joining another net. Label the whole net
+            # rather than draw part of it: a labelled net is always right, a short never is.
+            for _, (x, y) in points:
+                stub(x, y, 0.5, net, avoid)
+            counts["labelled_nets"] += 1
+            counts["unroutable_nets"] = counts.get("unroutable_nets", 0) + 1
+            continue
+        first = None
+        for poly in routes:
+            wire = design.add_wire(poly)
+            drawn_segs += list(zip(poly, poly[1:]))
+            counts["wires"] += 1
+            first = first or wire
+        if first is not None:
+            first.add_wire_label(net)                  # one label names the net, not one per pin
+        counts["wired_nets"] += 1
+    if crowded:
+        counts["crowded_pins"] = crowded
+    return counts
+
+
+ADS_DEVICE_LAYER = 231      # what ads_rflib's own symbols draw their bodies on
+SYMBOL_FONT = "FG_STICK"
+PIN_TEXT_H = 0.32
+
+
+def _symbol_pins(lib: str, cell: str) -> set:
+    """The pin numbers a generated symbol actually carries, as strings."""
+    de, db_uu = _de()
+    try:
+        sym = db_uu.open_design(f"{lib}:{cell}:symbol", de.db.DesignMode.READ_ONLY)
+    except Exception:
+        return set()
+    out = set()
+    for term in getattr(sym, "terms", []):
+        n = getattr(term, "term_number", None)
+        out.add(str(n) if n is not None else str(getattr(term, "name", getattr(term, "term_name", ""))))
+    return out
+
+
+def _generate_symbol(req: dict, cell: str, pins: dict, names: dict) -> str:
+    """A generic rectangular symbol for a part ADS has no cell for, in the project's own library.
+
+    Most real parts -- a multiphase controller, a DrMOS power stage -- have no ADS symbol, and
+    without one they cannot go on the schematic at all.
+
+    It is drawn the way ADS draws its own: a body outline on ``ads_device``, a lead from the
+    body to each pin, the pin's name beside it, and the cell name across the middle. A symbol
+    with only pin dots and no body is electrically complete and visually absent -- on a sheet it
+    reads as a scatter of unconnected dots, which is what the first version of this produced."""
+    de, db_uu = _de()
+    name = f"{req['library']}:{cell}:symbol"
+    try:
+        sym = db_uu.create_symbol(name)
+    except Exception:                                # already there: WRITE opens it empty
+        sym = db_uu.open_design(name, de.db.DesignMode.WRITE)
+    order = sorted(pins, key=lambda k: (not str(k).isdigit(), int(k) if str(k).isdigit() else str(k)))
+    rows = (len(order) + 1) // 2
+    # The body has to hold two columns of pin names without them meeting in the middle, so its
+    # width follows the longest name on each side rather than a fixed guess.
+    longest = max((len(names.get(k) or f"P{k}") for k in order), default=4)
+    body_x = _snap(max(1.25, longest * PIN_TEXT_H * 0.62 + 0.35))
+    lead = body_x + 1.0                           # pins sit a lead's length outside the body,
+    lead = _snap(lead)                            # on the grid, so wires meet them squarely
+    top, bottom = 1.0, -(rows - 1) * 2.0 - 1.0
+    layer = db_uu.LayerId(ADS_DEVICE_LAYER)
+    with de.db.Transaction(sym) as tr:
+        sym.add_wire([(-body_x, top), (body_x, top), (body_x, bottom),
+                      (-body_x, bottom), (-body_x, top)], layer_id=layer)
+        # above the body, not across it: inside, it lands on top of the pin names
+        sym.add_text(layer, cell, (0.0, top + 0.35), SYMBOL_FONT, 0.45,
+                     db_uu.TextAlignment.LOWER_CENTER)
+        for i, key in enumerate(order):
+            left = i % 2 == 0
+            side = -lead if left else lead
+            y = -(i // 2) * 2.0 - (0.0 if left else 1.0)
+            fig = sym.add_pin_fig_for_term_type(de.db.TermType.INPUT_OUTPUT, (side, y))
+            sym.add_wire([(side, y), (-body_x if left else body_x, y)], layer_id=layer)
+            pin_name = names.get(key) or f"P{key}"
+            sym.add_text(layer, pin_name, (-body_x + 0.2 if left else body_x - 0.2, y),
+                         SYMBOL_FONT, PIN_TEXT_H,
+                         db_uu.TextAlignment.CENTER_LEFT if left else db_uu.TextAlignment.CENTER_RIGHT)
+            net = sym.find_or_add_net(pin_name)
+            term = db_uu.ScalarTerm(net, pin_name, de.db.TermType.INPUT_OUTPUT,
+                                    number=int(key) if str(key).isdigit() else i + 1)
+            sym.add_pin(term, fig)
+        tr.commit()
+    sym.save_design()
+    return f"{req['library']}:{cell}"
+
+
 def build_schematic(req: dict) -> dict:
     """req: workspace, library, cell, components [{ref, value, model "lib:cell", fields, pins
-    {number: net}, value_param}]. Replaces the cell's schematic."""
+    {number: net}, pin_names {number: name}, value_param}]. Replaces the cell's schematic.
+    A component whose cell ADS does not have gets a generated symbol (see _generate_symbol)."""
     de, db_uu = _de()
+    ws = _workspace(req)
+    _library(req, ws)
+    generated = []
+    for c in req["components"]:                     # before the schematic transaction opens
+        lib, cell = c["model"].split(":", 1)
+        if de.cellview_exists(lib, cell, "symbol"):
+            continue                                # ADS has the real symbol; use it
+        own, pins = req["library"], c.get("pins") or {}
+        if de.cellview_exists(own, cell, "symbol") and _symbol_pins(own, cell) == {str(k) for k in pins}:
+            c["model"] = f"{own}:{cell}"            # the one generated earlier still fits
+            continue
+        # A generated symbol left over from an earlier run is only reusable while it still has
+        # the pins the caller is asking for. Reusing a stale one silently maps the connections
+        # onto whatever numbers it happens to have and drops the rest: a 26-pin part landing on
+        # a 16-pin symbol lost ten nets with nothing reported.
+        c["model"] = _generate_symbol(req, cell, pins, c.get("pin_names") or {})
+        generated.append({"ref": c["ref"], "asked_for": f"{lib}:{cell}", "generated": c["model"]})
     design = _design(req, "schematic", REPLACE, create=True)
+    placed = {}
     with de.db.Transaction(design) as tr:
         design.clear_design()
         for k, c in enumerate(req["components"]):
             lib, cell = c["model"].split(":", 1)
-            inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), ((k % 8) * 4.0, -(k // 8) * 4.0),
-                                       name=c["ref"], angle=0)
+            at = ((_snap(c["x"]), _snap(c["y"])) if c.get("x") is not None and c.get("y") is not None
+                  else ((k % 8) * 4.0, -(k // 8) * 4.0))
+            inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), at, name=c["ref"],
+                                       angle=float(c.get("angle") or 0.0))
             if c.get("value_param") and c.get("value"):
                 _set_param(inst, c["value_param"], c["value"])
             for key, v in (c.get("fields") or {}).items():
                 _set_prop(inst, key, str(v))
-            _connect(design, inst, c.get("pins") or {})
+            placed[c["ref"]] = inst
+        drawn = _draw_nets(design, req["components"], placed)
         tr.commit()
     design.save_design()
-    return {"components": len(req["components"])}
+    return {"components": len(req["components"]), "generated_symbols": generated} | drawn
 
 
 def read_schematic(req: dict) -> dict:
@@ -197,6 +681,29 @@ def read_schematic(req: dict) -> dict:
         comps.append({"ref": inst.name, "value": value, "model": f"{inst.library_name}:{inst.cell_name}",
                       "fields": fields, "pins": pins})
     return {"components": comps}
+
+
+def pin_positions(req: dict) -> dict:
+    """Where every pin of every placed component sits on the sheet.
+
+    A part is placed well when it sits beside the pin it serves: a decoupling capacitor next to
+    the VCC pin needs a wire a millimetre long, the same capacitor in a grid across the sheet
+    needs a label. The caller cannot know where a pin lands, because that depends on the
+    symbol's own geometry, so it asks."""
+    design = _design(req, "schematic", READ)
+    out: dict[str, dict[str, list]] = {}
+    for inst in design.instances:
+        if inst.cell_name == "GROUND":
+            continue
+        pins = {}
+        for term in inst.inst_terms:
+            key = str(term.term_number) if term.is_numbered else term.term_name
+            for pin in term.inst_pins:
+                x, y = _xy(pin.snap_point)
+                pins[key] = [x, y]
+        if pins:
+            out[inst.name] = pins
+    return {"pins": out}
 
 
 def set_fields(req: dict) -> dict:
@@ -456,6 +963,7 @@ def doctor(req: dict) -> dict:
 
 
 OPS = {"build_schematic": build_schematic, "read_schematic": read_schematic, "set_fields": set_fields,
+       "pin_positions": pin_positions,
        "start_board": start_board, "place": place, "add_copper": add_copper, "read_board": read_board,
        "transient": transient, "doctor": doctor}
 

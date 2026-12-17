@@ -37,6 +37,13 @@ class Component:
     fields: dict[str, str] = field(default_factory=dict)   # MPN, Manufacturer, LCSC, Rating, ...
     pins: list[Pin] = field(default_factory=list)
     model: str = ""                            # library:cell of the symbol or model
+    # where the symbol sits on the sheet. A schematic is drawn to be read, and the reader's
+    # help is the placement: a part put next to the parts it works with needs a short wire and
+    # tells the story of the circuit. Left None, the backend falls back to a plain grid, which
+    # is readable for a handful of parts and not much else.
+    x: float | None = None
+    y: float | None = None
+    angle: float = 0.0
 
 
 @dataclass

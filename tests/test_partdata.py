@@ -151,3 +151,25 @@ def test_vendor_model_esr_esl_from_a_netlist(cache, monkeypatch):
     assert "fSW 400 kHz" in doc["capacitors"]["C8"]["esr"]["source"]
     with pytest.raises(ValueError, match="no plain-text vendor model"):
         partdata.model("GRM99NOPE")
+
+
+def test_a_value_written_with_a_space_keeps_its_prefix():
+    """"22 uF" is 22 microfarads, not 22 farads.
+
+    ADS writes component values with a space between the number and the unit, and so does a
+    person. Parsed as two tokens the prefix was dropped, and the suite simulated a 22 F
+    capacitor -- a million times the part. The simulator's only complaint was that the
+    capacitor was "unusually large", on a line nothing reads.
+    """
+    from adsflow.core import units
+    F, H, R = units.default_unit_for("C1"), units.default_unit_for("L1"), units.default_unit_for("R1")
+    assert units.parse_value("22 uF", F).value == pytest.approx(22e-6)
+    assert units.parse_value("22uF", F).value == pytest.approx(22e-6)
+    assert units.parse_value("220 uF", F).value == pytest.approx(220e-6)
+    assert units.parse_value("300 nH", H).value == pytest.approx(300e-9)
+    assert units.parse_value("100 kOhm", R).value == pytest.approx(100e3)
+    # "nF" is nanofarad after a number, and "not fitted" only once the unit is settled
+    assert units.parse_value("22 nF", F).value == pytest.approx(22e-9)
+    assert units.parse_value("22 nF", F).dnp is False
+    v = units.parse_value("470pF DNP", F)
+    assert v.value == pytest.approx(470e-12) and v.dnp is True

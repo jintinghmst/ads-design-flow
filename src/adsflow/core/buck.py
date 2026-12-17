@@ -150,6 +150,17 @@ class BuckTestbench:
         t = 1 / self.fsw
         on = d * t - self.dead_time_s
         off = (1 - d) * t - 2 * self.dead_time_s
+        if on <= 0 or off <= 0:
+            # A duty this far out cannot be switched at this frequency: the gate pulses would
+            # have no width, or a negative one. Simulators report that as a parser error on the
+            # pulse expression, which says nothing about where the duty came from, so it is
+            # caught here with the numbers that produced it.
+            raise ValueError(
+                f"duty {d:.4g} cannot be switched at {self.fsw / 1e3:.0f} kHz with "
+                f"{self.dead_time_s * 1e9:.0f} ns dead time: high-side on-time {on * 1e9:.1f} ns, "
+                f"low-side on-time {off * 1e9:.1f} ns; both must be positive "
+                f"(duty must lie between {self.dead_time_s / t:.4g} and "
+                f"{1 - 2 * self.dead_time_s / t:.4g})")
         tstop = self.cycles * t
         rload = self.vout_target / self.iout
         e = self.edge_s
@@ -301,10 +312,24 @@ class BuckTestbench:
     def run_at_setpoint(self, simulate, iterations: int = 3, snap: bool = False) -> dict:
         """Adjust duty so the average output equals ``vout_target`` (open loop),
         mimicking what the regulator's loop does in steady state."""
-        d = self.vout_target / self.vin
+        t = 1 / self.fsw
+        lo = max(1e-4, 1.5 * self.dead_time_s / t)
+        hi = min(0.98, 1 - 3 * self.dead_time_s / t)
+        d = min(max(self.vout_target / self.vin, lo), hi)
         r = self.run(d, simulate)
         for k in range(iterations):
-            d *= self.vout_target / r["vout_avg"]
+            vout = r["vout_avg"]
+            if not math.isfinite(vout) or vout <= 1e-6 * max(self.vout_target, 1e-9):
+                # Correcting the duty by vout_target/vout_avg assumes the converter produced
+                # something. When it produced nothing the correction is unbounded, and the next
+                # run asks for a duty of thousands. Stop on the run that is already wrong rather
+                # than on the impossible one that follows it.
+                raise ValueError(
+                    f"the switched model produced {vout:.4g} V at duty {d:.4g} with "
+                    f"{self.vin:g} V in, where {self.vout_target:g} V was expected: the duty "
+                    f"cannot be corrected from a result this far from the target. Check the "
+                    f"switch resistances, the dead time and the load.")
+            d = min(max(d * self.vout_target / vout, lo), hi)
             r = self.run(d, simulate, snap=snap and k == iterations - 1)
         return r
 

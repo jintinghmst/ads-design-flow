@@ -75,6 +75,39 @@ against an ideal `Vin x D` of 4.992 V, 40 mV pk-pk ripple, SW swinging -1.07 V t
 cycle it conducts, so the switch equation, the diode model, the initial conditions and the
 dataset columns are all behaving.
 
+## Drawing a schematic: what ADS connects
+
+Replicating Konnect's schematic wiring (`crates/konnect-core/src/tools/sch_wiring.rs`) needed
+these settled first. All run on ADS 2026.
+
+| Question | Answer |
+|---|---|
+| Does a wire joining two pins create a net? | Yes. Connectivity comes from the geometry; the net gets a generated name (`N__3`) until a wire label names it |
+| Does `add_wire` take a polyline? | Yes, so an L route is one call rather than two wires |
+| Does a T need an explicit junction dot, as in KiCad? | **No.** Three pins joined by a wire ending in the middle of another are one net with no dot. Konnect's `find_t_junctions` has no counterpart here |
+| Do two wires that merely cross join? | **No.** An X of two wires leaves two nets, so a route may cross another freely |
+| Does a wire that runs *over* a pin join it? | **Yes**, and this is the trap. The pin need not be an endpoint: a run passing over it, or an L turning on it, joins it silently |
+| Does a wire ending on another wire join it? | **Yes** -- that is the T above, and it applies to a stub as much as a route |
+
+The consequence is that ADS needs an obstacle check KiCad does not. KiCad connects only what the
+file says is connected, so Konnect can route its single L and leave ERC to complain about what it
+crossed. Here a wrong wire is a wrong netlist with nothing to flag it, so `backend/ads/worker.py`
+routes only where it can prove the route touches nothing foreign, and labels the net instead when
+it cannot. Each of these produced a silently wrong netlist while it was being written:
+
+- the straight run taken when two pins share a column, returned before any check: it went
+  straight down the column through every pin between them;
+- the L's corner landing on a pin, invisible to a test that only asked whether a point lay
+  strictly inside a segment, because a corner is an endpoint of both segments that meet there;
+- a route ending on the stub of a labelled or grounded net, whose endpoint is a wire point and
+  not a pin;
+- a route running onto an earlier route, so the two nets merged;
+- the fallback stubs themselves, drawn without any check at all.
+
+None of these is visible from the return value of the call that drew them. They were caught by
+reading the sheet back and comparing it with the netlist that went in, which is what
+`test_a_drawn_schematic_reads_back_as_the_netlist_it_was_given` now does.
+
 ## Layout (stage 4): confirmed possible
 
 Run headless on ADS 2026 on 2026-12-15. Building a board from Python works; checking and

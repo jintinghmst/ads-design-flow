@@ -95,3 +95,44 @@ def test_buck_testbench_runs_in_ads_transient(tmp_path):
     r = _tb().run_at_setpoint(lambda c: b.transient(c, tmp_path), 2)
     assert r["vout_avg"] == pytest.approx(5.0, rel=0.02)
     assert 0 < r["vout_pp"] < 0.05
+
+
+@pytest.mark.ads
+def test_a_drawn_schematic_reads_back_as_the_netlist_it_was_given(tmp_path):
+    """The drawing must mean what it was asked to mean.
+
+    ADS takes connectivity from the geometry, so a wire that runs over a pin, turns on one, or
+    ends on another net's wire joins them without complaint. Every one of those produced a
+    silently wrong netlist while this was being written, and none of them is visible from the
+    call's return value: only reading the sheet back catches them.
+    """
+    from adsflow.backend.api import Component, Pin
+    b = open_backend(_project(tmp_path))
+    # a divider and its decoupling, placed so the router has to turn corners and avoid pins
+    comps = [
+        Component("R1", "1 kOhm", {"MPN": "A"}, [Pin("1", "", "VIN"), Pin("2", "", "MID")],
+                  "ads_rflib:R", x=0.0, y=0.0),
+        Component("R2", "2 kOhm", {"MPN": "B"}, [Pin("1", "", "MID"), Pin("2", "", "GND")],
+                  "ads_rflib:R", x=0.0, y=-3.0),
+        Component("C1", "1 uF", {"MPN": "C"}, [Pin("1", "", "MID"), Pin("2", "", "GND")],
+                  "ads_rflib:C", x=4.0, y=-3.0),
+        Component("C2", "10 uF", {"MPN": "D"}, [Pin("1", "", "VIN"), Pin("2", "", "GND")],
+                  "ads_rflib:C", x=4.0, y=0.0),
+    ]
+    out = b.build_schematic(comps, [])
+    assert out["components"] == 4
+    nets = {n: sorted(f"{r}.{p}" for r, p in pins) for n, pins in b.nets().items()}
+    assert nets == {"VIN": ["C2.1", "R1.1"],
+                    "MID": ["C1.1", "R1.2", "R2.1"],
+                    "GND": ["C1.2", "C2.2", "R2.2"]}
+
+
+@pytest.mark.ads
+def test_parts_placed_on_top_of_each_other_are_refused(tmp_path):
+    """Overlapping parts share pin points, which joins their nets and defeats every label."""
+    from adsflow.backend.api import Component, Pin
+    b = open_backend(_project(tmp_path))
+    comps = [Component(r, "1 kOhm", {"MPN": r}, [Pin("1", "", f"N{r}"), Pin("2", "", "GND")],
+                       "ads_rflib:R", x=0.0, y=0.0) for r in ("R1", "R2")]
+    with pytest.raises(RuntimeError, match="overlap"):
+        b.build_schematic(comps, [])

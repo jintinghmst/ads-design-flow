@@ -100,14 +100,32 @@ def read_schematic(project_dir: str) -> dict:
             "nets": {n: [list(p) for p in pins] for n, pins in b.nets().items()}}
 
 
+def pin_positions(project_dir: str) -> dict:
+    """Where every pin of the drawn schematic sits: {ref: {pin: [x, y]}}. Use it to place a
+    part against the pin it serves -- a decoupling capacitor beside its VCC pin is a short
+    wire, the same part in a grid across the sheet is a label -- then redraw with those
+    coordinates."""
+    return {"pins": open_backend(project_dir).pin_positions()}
+
+
 def build_schematic(project_dir: str, components: list, connections: list) -> dict:
     """Draw (or redraw) the schematic. Allowed from stage 2 (accepted specification).
     components: [{ref, value, model (library:cell), fields {MPN, Manufacturer, LCSC, ...},
-    pins [{number, name}]}]; connections: [[ref, pin number, net]]. Every component should carry
-    its MPN so stage 3 can fetch its data. A redraw after the schematic review reopens it."""
+    pins [{number, name}], x, y, angle}]; connections: [[ref, pin number, net]]. Every component
+    should carry its MPN so stage 3 can fetch its data. A redraw after the schematic review
+    reopens it.
+    Give ``x``, ``y`` (and ``angle``) to place a part where it belongs: parts that work together
+    placed together get short wires and a sheet that can be read. Without them the parts land on
+    a plain grid. Nets of a few pins are wired pin to pin and labelled once; a net on more than
+    four pins is treated as a rail and labelled at each pin instead; ground ends on a GROUND
+    symbol.
+    A part ADS has no symbol for (a controller, a power stage) gets a generated rectangular
+    symbol with its pins, listed in ``generated_symbols``: a placeholder for drawing and
+    connectivity, never a model."""
     design.require_stage(project_dir, 2)
     comps = [Component(c["ref"], c.get("value", ""), dict(c.get("fields") or {}),
-                       [Pin(**p) for p in c.get("pins") or []], c.get("model", "")) for c in components]
+                       [Pin(**p) for p in c.get("pins") or []], c.get("model", ""),
+                       c.get("x"), c.get("y"), float(c.get("angle") or 0.0)) for c in components]
     missing = sorted(c.ref for c in comps if not c.fields.get("MPN"))
     out = open_backend(project_dir).build_schematic(comps, [tuple(x) for x in connections])
     return out | {"without_mpn": missing, "next": design.status(project_dir)["next"]}
@@ -252,4 +270,4 @@ def read_board(project_dir: str) -> dict:
 
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
          design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
-         start_layout, start_board, place_parts, route_board, read_board]
+         start_layout, start_board, place_parts, route_board, read_board, pin_positions]

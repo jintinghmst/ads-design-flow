@@ -55,7 +55,9 @@ def call_worker(request: dict, timeout: float = 3600) -> dict:
         raise RuntimeError(f"the ADS worker gave no reply (exit {p.returncode}): {p.stderr[-2000:]}")
     reply = json.loads(tail[1])
     if not reply["ok"]:
-        raise RuntimeError(f"ADS: {reply['error']}")
+        where = [l.strip() for l in (reply.get("trace") or "").splitlines() if l.strip().startswith("File ")]
+        at = f" (at {where[-1]})" if where else ""
+        raise RuntimeError(f"ADS: {reply['error']}{at}")
     return reply["result"]
 
 
@@ -128,9 +130,20 @@ class AdsBackend:
             lib, cell = c.model.split(":", 1)
             value_param = {"R": "R", "L": "L", "C": "C"}.get(cell) if lib == "ads_rflib" else None
             reqs.append({"ref": c.ref, "value": c.value, "model": c.model, "fields": c.fields,
-                         "pins": pins[c.ref], "value_param": value_param})
-        call_worker(self._req("build_schematic", components=reqs))
-        return {"components": len(components), "nets": len({n for p in pins.values() for n in p.values()})}
+                         "pins": pins[c.ref], "value_param": value_param,
+                         "pin_names": {p.number: p.name for p in c.pins if p.name},
+                         "x": c.x, "y": c.y, "angle": c.angle})
+        res = call_worker(self._req("build_schematic", components=reqs))
+        drawn = {k: v for k, v in res.items() if k in ("wired_nets", "labelled_nets",
+                                                       "ground_nets", "wires", "crowded_pins",
+                                                       "unroutable_nets")}
+        return {"components": len(components), "generated_symbols": res.get("generated_symbols") or [],
+                "nets": len({n for p in pins.values() for n in p.values()})} | drawn
+
+    def pin_positions(self) -> dict:
+        """{ref: {pin: [x, y]}} for every placed component, so a caller can place a part
+        against the pin it serves rather than guessing the symbol's geometry."""
+        return call_worker(self._req("pin_positions"))["pins"]
 
     def set_fields(self, ref: str, fields: dict[str, str]) -> None:
         call_worker(self._req("set_fields", ref=ref, fields=fields))
