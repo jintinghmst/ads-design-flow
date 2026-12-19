@@ -42,6 +42,30 @@ def inductor_ripple_pp(vin: float, vout: float, l_h: float, fsw: float) -> float
     return (vin - vout) * duty(vin, vout) / (l_h * fsw)
 
 
+def inductor_ripple_pp_loaded(vin: float, vout: float, l_h: float, fsw: float, i_leg: float,
+                              r_hs: float = 0.0, r_ls: float = 0.0, r_dcr: float = 0.0) -> float:
+    """Peak-to-peak inductor ripple with the conduction drops that set the real duty.
+
+    ``inductor_ripple_pp`` assumes an ideal switch: D = Vout/Vin. The drops across the
+    high side, the low side and the winding make the converter hold a larger duty to
+    balance volt-seconds, which stretches the on-time and widens the triangle. At a few
+    hundred mV of output and tens of amps per leg those drops are a tenth of the
+    off-state volt-seconds, so the ideal form understates the ripple by about as much --
+    enough that comparing a switched transient against it looks like a modelling error
+    when nothing is wrong. ``i_leg`` is ONE leg's average current.
+
+    Volt-second balance with D(Vin - Vout - I(R_hs + R_dcr)) = (1 - D)(Vout + I(R_ls + R_dcr))
+    gives the duty below, the same form the loss budget already uses.
+    """
+    v_off = vout + i_leg * (r_ls + r_dcr)              # across L while the low side conducts
+    v_on = vin - vout - i_leg * (r_hs + r_dcr)         # across L while the high side conducts
+    denom = vin + i_leg * (r_ls - r_hs)
+    if denom <= 0 or v_on <= 0:                        # no CCM solution; fall back to ideal
+        return inductor_ripple_pp(vin, vout, l_h, fsw)
+    d = min(max(v_off / denom, 0.0), 1.0)
+    return v_on * d / (l_h * fsw)
+
+
 def output_ripple_pp(i_ripple_pp: float, fsw: float, c_f: float, esr_ohm: float) -> dict:
     """Output ripple: capacitive term dI/(8 fsw C) and ESR term dI*ESR.
 
@@ -104,6 +128,10 @@ class BuckTestbench:
     cin: list[CapBank]
     rds_hs_ohm: float
     rds_ls_ohm: float
+    # Interleaved phases sharing one input bank, one output bank and one duty. ``iout`` is the
+    # TOTAL load; each leg carries iout/phases. One phase keeps the original node names, so a
+    # single-phase bench is bit-for-bit what it was.
+    phases: int = 1
     source_r_ohm: float = 0.05
     source_l_h: float = 100e-9
     dead_time_s: float = 10e-9
@@ -144,6 +172,14 @@ class BuckTestbench:
                     ck.L(f"L{name}{i}", f"{low}{i}b", "0", esl)]
         return els
 
+    @property
+    def n_phases(self) -> int:
+        return max(1, int(self.phases))
+
+    def suffix(self, k: int) -> str:
+        """Phase k's node suffix; empty for a single phase so old names survive."""
+        return "" if self.n_phases == 1 else str(k + 1)
+
     def circuit(self, d: float, solver=SOLVER_LADDER[0]) -> ck.Circuit:
         """The open-loop switched buck at duty ``d``. Nodes the run reads: src, s1, vin, vic,
         sw, lx, vout, vload, lgnd, in<i>a/b (input capacitors) and vbst (bootstrap)."""
@@ -176,27 +212,37 @@ class BuckTestbench:
                     ck.C("CVIC", "vic", "0", self.c_vin_pin_f))
         else:
             cir.add(ck.R("RHOT", "vin", "vic", max(self.r_hot_ohm, 1e-6)))
-        cir.add(
-            # gate drives: HS on for `on`, LS on for `off`, dead time between
-            ck.VPulse("VGH", "gh", "0", 0, 5, 0, e, e, on, t),
-            ck.VPulse("VGL", "gl", "0", 0, 5, on + self.dead_time_s, e, e, off, t),
-            # switches as gate-controlled conductances, ramping over the gate edge
-            ck.Switch("SHS", "vic", "sw", "gh", self.rds_hs_ohm),
-            ck.Switch("SLS", "sw", "0", "gl", self.rds_ls_ohm),
-            # body diode of the low-side FET carries current during dead time
-            ck.Diode("DLS", "0", "sw", "DBODY"),
-            ck.C("CSW", "sw", "0", self.c_sw_f),
-            ck.R("RSWP", "sw", "swp", max(self.r_sw_path_ohm, 1e-6)),
-            ck.L("LSWP", "swp", "swl", self.l_sw_path_h) if self.l_sw_path_h > 0
-            else ck.VDC("VSWP", "swp", "swl", 0.0),
-            ck.L("L1", "swl", "lx", self.l_h, ic_a=self.iout),
-            ck.R("RDCR", "lx", "vout", self.l_dcr_ohm))
-        cir.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
+        n = self.n_phases
         if self.c_boot_f > 0:
-            cir.add(ck.VDC("VDRV", "vdrv", "0", self.v_drv), ck.Diode("DBOOT", "vdrv", "vbst", "DBST"),
-                    ck.C("CBOOT", "vbst", "sw", self.c_boot_f, ic_v=self.v_drv - 0.4),
-                    ck.R("RBLEED", "vbst", "sw", 1e6))
+            cir.add(ck.VDC("VDRV", "vdrv", "0", self.v_drv))
             cir.models.append(ck.DiodeModel("DBST", 1e-9, 1.2, 1.0))
+        for k in range(n):
+            # One leg per phase, fired T/n apart. That interleaving is what cancels output
+            # ripple and input RMS current, and it is the whole reason a converter is built
+            # this way: a single-phase model cannot show it at all.
+            q = self.suffix(k)
+            sw, swp, swl, lx, gh, gl = f"sw{q}", f"swp{q}", f"swl{q}", f"lx{q}", f"gh{q}", f"gl{q}"
+            shift = (k * t / n) % t
+            cir.add(
+                # gate drives: HS on for `on`, LS on for `off`, dead time between
+                ck.VPulse(f"VGH{q}", gh, "0", 0, 5, shift, e, e, on, t),
+                ck.VPulse(f"VGL{q}", gl, "0", 0, 5, (shift + on + self.dead_time_s) % t, e, e, off, t),
+                # switches as gate-controlled conductances, ramping over the gate edge
+                ck.Switch(f"SHS{q}", "vic", sw, gh, self.rds_hs_ohm),
+                ck.Switch(f"SLS{q}", sw, "0", gl, self.rds_ls_ohm),
+                # body diode of the low-side FET carries current during dead time
+                ck.Diode(f"DLS{q}", "0", sw, "DBODY"),
+                ck.C(f"CSW{q}", sw, "0", self.c_sw_f),
+                ck.R(f"RSWP{q}", sw, swp, max(self.r_sw_path_ohm, 1e-6)),
+                ck.L(f"LSWP{q}", swp, swl, self.l_sw_path_h) if self.l_sw_path_h > 0
+                else ck.VDC(f"VSWP{q}", swp, swl, 0.0),
+                ck.L(f"L{k + 1}", swl, lx, self.l_h, ic_a=self.iout / n),
+                ck.R(f"RDCR{q}", lx, "vout", self.l_dcr_ohm))
+            if self.c_boot_f > 0:
+                cir.add(ck.Diode(f"DBOOT{q}", "vdrv", f"vbst{q}", "DBST"),
+                        ck.C(f"CBOOT{q}", f"vbst{q}", sw, self.c_boot_f, ic_v=self.v_drv - 0.4),
+                        ck.R(f"RBLEED{q}", f"vbst{q}", sw, 1e6))
+        cir.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
         cir.add(*self._banks("OUT", "vout", self.cout, self.vout_target))
         cir.add(ck.R("ROUTP", "vout", "vop", max(self.r_out_path_ohm, 1e-6)),
                 ck.L("LOUTP", "vop", "vload", self.l_out_path_h) if self.l_out_path_h > 0
@@ -210,6 +256,31 @@ class BuckTestbench:
         cir.tran = ck.Tran(t / 400, tstop, self.tmax_s, True, method, order, reltol)
         cir.check()
         return cir
+
+    def _phase_lags(self, res, w, tw, vin_avg: float) -> list[float]:
+        """Each leg's switch-node rising edge as a fraction of a switching period after
+        leg 1's. [] when fewer than two edges resolve, or when a leg never rises."""
+        if self.n_phases < 2:
+            return []
+        mid = vin_avg / 2
+
+        def rises(k):
+            hi = res[f"sw{self.suffix(k)}"][w] > mid
+            return tw[1:][hi[1:] & ~hi[:-1]]
+
+        ref = rises(0)
+        if len(ref) < 2:
+            return []
+        period = float(np.mean(np.diff(ref)))
+        out = []
+        for k in range(self.n_phases):
+            edges = [x for x in rises(k) if x > ref[0]]
+            if not edges:
+                return []
+            # against the last leg-1 edge at or before each of this leg's
+            d = [(x - ref[np.searchsorted(ref, x, side="right") - 1]) / period for x in edges]
+            out.append(float(np.mean(d) % 1.0))
+        return out
 
     def run(self, d: float, simulate, snap: bool = False) -> dict:
         """Steady state at duty ``d`` over the last ``measure_cycles``. ``eff`` is P_load / P_source
@@ -229,9 +300,11 @@ class BuckTestbench:
         t_end = t[-1]
         w = t >= t_end - self.measure_cycles / self.fsw
         vout, vin = res["vout"][w], res["vin"][w]
-        il = None
-        # inductor current = current through RDCR = (V(lx) - V(vout)) / DCR
-        il = (res["lx"][w] - res["vout"][w]) / self.l_dcr_ohm
+        # inductor current per phase = current through its RDCR = (V(lx) - V(vout)) / DCR
+        legs = [(res[f"lx{self.suffix(k)}"][w] - res["vout"][w]) / self.l_dcr_ohm
+                for k in range(self.n_phases)]
+        il = legs[0]              # saturation and ripple are per-phase questions
+        il_total = sum(legs)
         # input capacitor current: source current minus switch current is not
         # directly a vector; take it from the Cin ESR resistors.
         icin = sum((res[f"in{i}a"][w] - res[f"in{i}b"][w]) / (b.esr_each_ohm / b.count)
@@ -245,7 +318,12 @@ class BuckTestbench:
             return float(np.trapezoid(x, tw) / (tw[-1] - tw[0]))
         p_src = avg(res["src"][w] * (res["src"][w] - res["s1"][w]) / self.source_r_ohm)
         p_load = avg(vload ** 2 / (self.vout_target / self.iout))
-        extra = {"snap": np.vstack([tw - tw[0], res["vic"][w], vload, il, res["sw"][w], icin])} if snap else {}
+        sw0 = res[f"sw{self.suffix(0)}"][w]
+        extra = {"snap": np.vstack([tw - tw[0], res["vic"][w], vload, il, sw0, icin])} if snap else {}
+        leg_avg = [float(np.trapezoid(x, tw) / (tw[-1] - tw[0])) for x in legs]
+        spread = ((max(leg_avg) - min(leg_avg)) / abs(sum(leg_avg) / len(leg_avg))
+                  if len(leg_avg) > 1 and sum(leg_avg) else 0.0)
+        lags = self._phase_lags(res, w, tw, float(vin.mean()))
         return extra | {
             "duty": d,
             "solver": options,
@@ -258,7 +336,17 @@ class BuckTestbench:
             "icin_rms": rms(icin),
             "vload_avg": float(np.trapezoid(vload, tw) / (tw[-1] - tw[0])),
             "vload_pp": float(vload.max() - vload.min()),
-            "vsw_max": float(res["sw"][w].max()),
+            "vsw_max": float(max(res[f"sw{self.suffix(k)}"][w].max() for k in range(self.n_phases))),
+            # the whole point of interleaving: total ripple into the output bank, and how
+            # evenly the phases share, which is a requirement in its own right
+            "phases": self.n_phases,
+            "il_total_avg": float(np.trapezoid(il_total, tw) / (tw[-1] - tw[0])),
+            "il_total_pp": float(il_total.max() - il_total.min()),
+            "il_phase_avg": leg_avg,
+            "il_spread": spread,
+            # read back out of the waveform rather than assumed from how the gates were
+            # written: leg k's switch-node rise as a fraction of a period after leg 1's
+            "phase_lag_frac": lags,
             "p_in_w": p_src,
             "p_out_w": p_load,
             "eff": p_load / p_src if p_src > 0 else float("nan"),
@@ -290,7 +378,9 @@ class BuckTestbench:
             except Exception:
                 if shrink == 0.45:
                     raise
-        t, v = res["time"], res["sw"]
+        # the edge-resolved run looks at one phase: every leg switches identically,
+        # only shifted in time
+        t, v = res["time"], res[f"sw{self.suffix(0)}"]
         T = 1 / self.fsw
         t0 = (cycles - 1) * T
         last = t >= t0
@@ -298,7 +388,7 @@ class BuckTestbench:
                "ring_hz": None, "ring_hz_cf": f_cf, "tmax_s": tmax,
                "waves": {"t": t[last], "sw": v[last], "vic": res["vic"][last]}}
         if self.c_boot_f > 0:
-            out["waves"]["vbst"] = res["vbst"][last]
+            out["waves"]["vbst"] = res[f"vbst{self.suffix(0)}"][last]
         # ringing after the high-side turn-on edge of the last cycle
         win = (t >= t0 + 2 * self.edge_s) & (t <= t0 + min(0.8 * d * T, 2e-7))
         if win.sum() > 20:

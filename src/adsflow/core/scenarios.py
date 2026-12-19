@@ -258,19 +258,33 @@ def faults(make, vin: float, *, i_overload: float, r_short: float, i_sat: Param,
         t_ev = sim.t
         sim.load = fault
         w1 = sim.run(t_ev + t_fault, record_every=2)
-        i_pk = float(w1.il.max())
         sim.load = cv.Load.current(0.5)
         w2 = sim.run(sim.t + t_after, record_every=4)
         if waves is not None:
             waves[label] = (w1, w2, t_ev)
+        # Clearing a fault is as hard on the parts as the fault itself: the energy stored
+        # while the output was held down comes out on removal. Taking the peak over the
+        # fault window ALONE reported 37 A on a run whose recovery reversed to -67 A and
+        # put 5 V on a 1 V rail -- and scored it as a pass. Judge both windows.
+        i_pk = max(float(w1.il.max()), float(w2.il.max()))
+        i_rev = min(float(w1.il.min()), float(w2.il.min()))
+        v_pk = max(float(w1.vload.max()), float(w2.vload.max()))
+        v_cap = 1.2 * val(v_target)
         m = w2.window(w2.t[-1] - 100e-6)
         rec = bool(abs(w2.vload[m].mean() / val(v_target) - 1) < 0.01)
         ev = [e[1] for e in w1.events if e[0] >= t_ev] + [e[1] for e in w2.events if e[0] > w1.t[-1]]
         miss = "" if sim.c.c.validated_by else "controller model not validated"
-        out.append(check(f"{label.capitalize()} response", f"inductor peak <= Isat {val(i_sat):.1f} A; recovers",
-                         f"peak I_L {i_pk:.2f} A; protection events {ev[:6]}; "
+        # a core does not care which way the flux points, so reverse current is judged
+        # against the same saturation rating
+        worst = max(i_pk, abs(i_rev))
+        out.append(check(f"{label.capitalize()} response",
+                         f"|inductor current| <= Isat {val(i_sat):.1f} A through the fault and its "
+                         f"removal; output stays below {v_cap:.2f} V; recovers",
+                         f"peak I_L {i_pk:.2f} A, reverse {i_rev:.2f} A; output peak {v_pk:.3f} V; "
+                         f"protection events {ev[:6]}; "
                          f"{'recovered' if rec else 'did NOT recover'} after removal",
-                         i_pk <= val(i_sat) and rec, "closed-loop switched simulation",
-                         inputs | _model(sim) | {"Isat": i_sat}, value=i_pk, limit=val(i_sat),
+                         worst <= val(i_sat) and v_pk <= v_cap and rec,
+                         "closed-loop switched simulation, fault and removal windows",
+                         inputs | _model(sim) | {"Isat": i_sat}, value=worst, limit=val(i_sat),
                          missing_model=miss))
     return out

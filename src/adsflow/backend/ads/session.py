@@ -136,7 +136,7 @@ class AdsBackend:
         res = call_worker(self._req("build_schematic", components=reqs))
         drawn = {k: v for k, v in res.items() if k in ("wired_nets", "labelled_nets",
                                                        "ground_nets", "wires", "crowded_pins",
-                                                       "unroutable_nets")}
+                                                       "unroutable_nets", "trunks", "loose_stubs")}
         return {"components": len(components), "generated_symbols": res.get("generated_symbols") or [],
                 "nets": len({n for p in pins.values() for n in p.values()})} | drawn
 

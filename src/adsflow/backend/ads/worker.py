@@ -467,6 +467,13 @@ def _draw_nets(design, components: list[dict], placed: dict) -> dict:
                 ticks = [[(x, y), (tx, y)] for x, y in members]
             ticks = [t for t in ticks if abs(t[0][0] - t[1][0]) > TOL or abs(t[0][1] - t[1][1]) > TOL]
             polys = [line] + ticks
+            # _touches ignores a polyline's endpoints, which is right for a stub -- its start
+            # IS its pin -- and wrong for a trunk, whose two ends are free and can come down
+            # exactly on another net's pin. A ground trunk one unit above its own pins landed
+            # on the 3.3 V and 1.8 V pins of the capacitors it was serving and shorted them.
+            ends = [line[0], line[1]] + [t[1] for t in ticks]
+            if any(abs(e[0] - a[0]) < TOL and abs(e[1] - a[1]) < TOL for e in ends for a in avoid):
+                continue
             if all(not _touches(q, list(avoid)) and not _conflicts(q, drawn_segs) for q in polys):
                 wire = design.add_wire(line)
                 drawn_segs.append((line[0], line[1]))

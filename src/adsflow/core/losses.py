@@ -49,15 +49,25 @@ class PowerStage:
 class Operating:
     vin: float
     vout: float
-    iout: float
-    fsw: float
-    l_h: float
+    iout: float                   # the TOTAL load, shared between the phases
+    fsw: float                    # per phase
+    l_h: float                    # one leg's inductor
     ambient_c: float
-    r_dcr: float = 0.0            # ohm at temperature (from parts.Inductor.dcr_at)
-    p_core: float = 0.0           # W
+    r_dcr: float = 0.0            # ohm at temperature, one leg (from parts.Inductor.dcr_at)
+    p_core: float = 0.0           # W, total over the inductors
     p_caps: float = 0.0           # W, capacitor ESR total
-    r_copper: float = 0.0         # ohm, board copper in series with the load current
-    r_copper_in: float = 0.0      # ohm, board copper carrying the input current
+    r_copper: float = 0.0         # ohm, board copper in series with the load current (shared)
+    r_copper_in: float = 0.0      # ohm, board copper carrying the input current (shared)
+    phases: int = 1               # legs sharing the load, each with its own stage and inductor
+
+    @property
+    def n(self) -> int:
+        return max(1, int(self.phases))
+
+    @property
+    def i_leg(self) -> float:
+        """What one power stage and one inductor carry."""
+        return self.iout / self.n
 
 
 @dataclass
@@ -65,8 +75,9 @@ class LossBudget:
     duty: float
     di_pp: float
     tj_c: float
-    parts: dict[str, float] = field(default_factory=dict)   # W
+    parts: dict[str, float] = field(default_factory=dict)   # W, totals over every phase
     missing: list[str] = field(default_factory=list)
+    phases: int = 1
 
     @property
     def p_loss(self) -> float:
@@ -74,48 +85,64 @@ class LossBudget:
 
     @property
     def p_ic(self) -> float:
+        """Every power stage together."""
         return sum(v for k, v in self.parts.items() if k.startswith("ic:"))
+
+    @property
+    def p_ic_each(self) -> float:
+        """One package: what its own theta_JA has to carry."""
+        return self.p_ic / max(1, int(self.phases))
 
 
 def budget(ps: PowerStage, op: Operating, iterations: int = 30) -> tuple[LossBudget, float]:
-    """Loss budget and efficiency, solving Tj and duty self-consistently."""
+    """Loss budget and efficiency, solving Tj and duty self-consistently.
+
+    Every ``ic:`` and inductor term is one device's loss multiplied by the number of
+    phases, so ``parts`` totals the converter while ``tj_c`` and ``p_ic_each`` stay one
+    package's. Shared items -- the output and input copper, the capacitor ESR -- carry the
+    total current and are not multiplied."""
     tj = op.ambient_c + 20
+    n, il = op.n, op.i_leg
     for _ in range(iterations):
         r_hs, r_ls = ps.rds("hs", tj), ps.rds("ls", tj)
-        r_series = op.r_dcr + op.r_copper
-        d = (op.vout + op.iout * (r_ls + r_series)) / (op.vin + op.iout * (r_ls - r_hs))
+        # the shared output copper carries the whole load; the inductor and the low side
+        # carry one leg's, so their drops enter the duty separately
+        v_cu = op.iout * op.r_copper
+        d = (op.vout + v_cu + il * (r_ls + op.r_dcr)) / (op.vin + il * (r_ls - r_hs))
         d = min(max(d, 0.0), 1.0)
-        di = (op.vin - op.vout) * d / (op.l_h * op.fsw)
-        i_v, i_p = op.iout - di / 2, op.iout + di / 2
-        sq = op.iout ** 2 + di ** 2 / 12
-        b = LossBudget(d, di, tj)
-        b.parts["ic:conduction high side"] = d * sq * r_hs
-        b.parts["ic:conduction low side"] = (1 - d) * sq * r_ls
+        di = (op.vin - op.vout) * d / (op.l_h * op.fsw)      # one leg's ripple
+        i_v, i_p = il - di / 2, il + di / 2
+        sq = il ** 2 + di ** 2 / 12                          # one leg's RMS squared
+        b = LossBudget(d, di, tj, phases=n)
+        b.parts["ic:conduction high side"] = n * d * sq * r_hs
+        b.parts["ic:conduction low side"] = n * (1 - d) * sq * r_ls
         if ps.t_rise is not None and ps.t_fall is not None:
-            b.parts["ic:switching"] = 0.5 * op.vin * (max(i_v, 0) * val(ps.t_rise) + i_p * val(ps.t_fall)) * op.fsw
+            b.parts["ic:switching"] = n * 0.5 * op.vin * (max(i_v, 0) * val(ps.t_rise)
+                                                          + i_p * val(ps.t_fall)) * op.fsw
         else:
             b.missing.append("switching times")
         if ps.coss_hs is not None and ps.coss_ls is not None:
-            b.parts["ic:output charge"] = 0.5 * (val(ps.coss_hs) + val(ps.coss_ls)) * op.vin ** 2 * op.fsw
+            b.parts["ic:output charge"] = n * 0.5 * (val(ps.coss_hs) + val(ps.coss_ls)) * op.vin ** 2 * op.fsw
         else:
             b.missing.append("Coss")
         if ps.t_dead is not None and ps.vf_body is not None:
-            b.parts["ic:dead time"] = val(ps.vf_body) * (max(i_v, 0) + i_p) * val(ps.t_dead) * op.fsw
+            b.parts["ic:dead time"] = n * val(ps.vf_body) * (max(i_v, 0) + i_p) * val(ps.t_dead) * op.fsw
         else:
             b.missing.append("dead time / body diode")
         if ps.qg_total is not None:
-            b.parts["ic:gate drive"] = val(ps.qg_total) * op.fsw * op.vin
+            b.parts["ic:gate drive"] = n * val(ps.qg_total) * op.fsw * op.vin
         else:
             b.missing.append("gate charge")
         if ps.iq is not None:
-            b.parts["ic:quiescent"] = val(ps.iq) * op.vin
-        b.parts["inductor copper"] = sq * op.r_dcr
+            b.parts["ic:quiescent"] = n * val(ps.iq) * op.vin
+        b.parts["inductor copper"] = n * sq * op.r_dcr
         b.parts["inductor core"] = op.p_core
         b.parts["capacitor ESR"] = op.p_caps
         b.parts["board copper (output path)"] = op.iout ** 2 * op.r_copper
         pin_est = op.vout * op.iout + sum(b.parts.values())
         b.parts["board copper (input path)"] = (pin_est / op.vin) ** 2 * op.r_copper_in
-        new_tj = op.ambient_c + b.p_ic * (val(ps.theta_ja) if ps.theta_ja is not None else 0.0)
+        # one package's own loss through its own theta_JA, not the pair's
+        new_tj = op.ambient_c + b.p_ic_each * (val(ps.theta_ja) if ps.theta_ja is not None else 0.0)
         if abs(new_tj - tj) < 0.01:
             tj = new_tj
             break
@@ -166,7 +193,9 @@ def efficiency_checks(ps: PowerStage, op: Operating, *, eta_min: Param | None = 
         lim_t = val(ps.tj_max) if ps.tj_max is not None else None
         out.append(check(f"IC junction temperature at {op.ambient_c:g} °C ambient",
                          f"<= {lim_t:.0f} °C" if lim_t else "reported",
-                         f"{b.tj_c:.0f} °C ({b.p_ic * 1e3:.0f} mW in the IC)", (b.tj_c <= lim_t) if lim_t else True,
+                         f"{b.tj_c:.0f} °C ({b.p_ic_each * 1e3:.0f} mW in one package"
+                         + (f", {b.p_ic * 1e3:.0f} mW over {b.phases} phases)" if b.phases > 1 else ")"),
+                         (b.tj_c <= lim_t) if lim_t else True,
                          "Tj = Ta + P_ic theta_JA, RDS(on) at Tj", srcs | {"theta_JA": ps.theta_ja, "Tj max": ps.tj_max},
                          missing_model=("missing: " + ", ".join(b.missing)) if b.missing else "",
                          to_complete="theta_JA is for the datasheet's test board; confirm with a thermal "

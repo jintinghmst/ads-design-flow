@@ -96,6 +96,7 @@ DEFAULTS = {
     ("ic", "t_dead"): (10e-9, "s"), ("ic", "t_edge"): (5e-9, "s"), ("ic", "c_sw"): (300e-12, "F"),
     ("source", "r"): (0.05, "ohm"), ("source", "l"): (1e-6, "H"),
     ("design", "resistor_tol_pct"): (1.0, "%"), ("design", "er"): (4.5, ""),
+    ("design", "phases"): (1, ""),
 }
 
 # Worst-case bounds for inputs no document gives. A check whose only unsourced inputs are
@@ -390,6 +391,15 @@ class Context:
                                   val(self.cap_param(ref, "esl"))))
         return out
 
+    @cached_property
+    def phases(self) -> int:
+        return max(1, int(val(self.pd("design", "phases", "phase count"))))
+
+    @property
+    def iout_phase(self) -> float:
+        """What one inductor and one power stage carry: the load divided between the legs."""
+        return val(self.op["iout_max"]) / self.phases
+
     def testbench(self, vin: float, iout: float) -> bk.BuckTestbench:
         need(**{"ic.rds_hs": self.p("ic", "rds_hs"), "ic.rds_ls": self.p("ic", "rds_ls")})
         tb = bk.BuckTestbench(
@@ -403,7 +413,9 @@ class Context:
             dead_time_s=2 * val(self.pd("ic", "t_edge", "switching edge")) + val(self.pd("ic", "t_dead", "dead time")),
             c_sw_f=val(self.pd("ic", "c_sw", "switch-node C")),
             edge_s=val(self.pd("ic", "t_edge", "switching edge")), cycles=self.s.tran_cycles,
-            measure_cycles=self.s.tran_measure_cycles)
+            measure_cycles=self.s.tran_measure_cycles,
+            # the converter's phase count: iout is the total, each leg carries iout/phases
+            phases=int(val(self.pd("design", "phases", "phase count"))))
         return tb
 
     def with_layout(self, tb, edges: bool):
@@ -481,7 +493,11 @@ class Context:
         """The generic controller's design (or the datasheet's, when given): crossover at
         ``crossover_fraction`` x fsw, full load, Vin nominal."""
         fsw, vin, vout = val(self.fsw), val(self.op["vin_nom"]), self.vout_set
-        L = val(self.L)
+        L, n = val(self.L), self.phases
+        # n identical legs in parallel feed one output: to the voltage loop they look
+        # like a single converter of L/n. Per-leg quantities (the sensed current, the
+        # slope compensation, one inductor's ripple) stay per leg.
+        Le = L / n
         rt, rb = (val(x) for x in self.divider)
         h = rb / (rt + rb)
         c = sum(val(self.value(r)) * self.derate(r, vout) for r in self.caps("cout"))
@@ -497,21 +513,55 @@ class Context:
             T = 1 / fsw
             d = vout / vin
             mc = 1 + slope / (r_i * (vin - vout) / L)
-            wp = 1 / (c * r_load) + T / (L * c) * (mc * (1 - d) - 0.5)
-            gvc = lambda s: (r_load / r_i) / (1 + r_load * T / L * (mc * (1 - d) - 0.5)) \
+            # one current command drives n legs, so the command-to-output-current gain
+            # is n/r_i, i.e. an effective sense resistance of r_i/n
+            ri_e = r_i / n
+            wp = 1 / (c * r_load) + T / (Le * c) * (mc * (1 - d) - 0.5)
+            gvc = lambda s: (r_load / ri_e) / (1 + r_load * T / Le * (mc * (1 - d) - 0.5)) \
                 * (1 + s * c * esr) / (1 + s / wp)  # noqa: E731
             wz, wp2 = wp, min(1 / (c * esr), math.pi * fsw)
             num, den = cv.type2(1.0, wz, wp2)
             k = 1 / abs(np.polyval(num, s) / np.polyval(den, s) * gvc(s) * h)
             return {"kind": kind, "comp": cv.type2(k, wz, wp2), "r_i": r_i, "slope": slope, "fc": fc}
         if kind == "voltage_mode":
-            w0, wp1, wp2 = 1 / math.sqrt(L * c), min(1 / (c * esr), math.pi * fsw), math.pi * fsw
+            w0, wp1, wp2 = 1 / math.sqrt(Le * c), min(1 / (c * esr), math.pi * fsw), math.pi * fsw
             num, den = cv.type3(1.0, w0, w0, wp1, wp2)
-            zl, zc = s * L + val(self.pd("inductor", "dcr", "inductor DCR")), esr + 1 / (s * c)
+            zl, zc = s * Le + val(self.pd("inductor", "dcr", "inductor DCR")) / n, esr + 1 / (s * c)
             k = 1 / abs(np.polyval(num, s) / np.polyval(den, s) * vin * zc / (zl + zc) * h)
             return {"kind": kind, "comp": cv.type3(k, w0, w0, wp1, wp2), "fc": fc}
+        # The COT comparator rides on the ripple of the TOTAL inductor current, which
+        # interleaving partly cancels: with m = floor(n D),
+        #   dI_total / dI_leg = (m + 1 - n D)(n D - m) / (n D (1 - D))
+        # which is 1 at n = 1 and 0 wherever D is an exact multiple of 1/n. Size the
+        # injected ramp against that, not against one leg's ripple, or the model's ramp
+        # would swamp the signal it is meant to ride on. Floored at 0.05 so a duty that
+        # cancels exactly does not divide by zero.
         dil = bk.inductor_ripple_pp(vin, vout, L, fsw)
-        return {"kind": kind, "k_ramp": 0.03 * val(self.vref) / dil, "tau_ramp": 10 / fsw, "fc": fc}
+        d = vout / vin
+        m_ = math.floor(n * d)
+        k_int = (((m_ + 1 - n * d) * (n * d - m_)) / (n * d * (1 - d))) if 0 < d < 1 else 1.0
+        dil_total = dil * max(k_int, 0.05)
+        # The ramp is k_ramp * (I_L - lowpass(I_L)): a high-pass whose corner is 1/(2 pi tau).
+        # Where that corner sits relative to the crossover decides the modelled loop, and the
+        # two ends of it contradict each other on the same design:
+        #
+        #   tau = 10 / fsw  -> corner fsw/63, BELOW the crossover. The term stops being ripple
+        #       injection and feeds the loop's own control signal back: on a load step the
+        #       lowpass lags, the difference grows to many times the ripple and enters the
+        #       comparator with the sign that OPPOSES the correction. Measured 138 mVpp of
+        #       load-step deviation, but 66 deg of phase margin -- part of it supplied by
+        #       that same spurious feedback.
+        #   tau = 1/(2 pi fc) -> corner at the crossover, which is what "inject the ripple,
+        #       not the control signal" asks for. Same design: 62 mVpp, but 33 deg.
+        #
+        # Raising k_ramp does not buy the margin back; it degrades the step steeply
+        # (62 -> 388 mVpp over a 5x sweep). So within this generic model the transient and
+        # the phase margin cannot both be met, and which number to believe depends on a
+        # constant no datasheet gives. The default stays where it was so existing designs do
+        # not move; a design that wants the other end sets ic.tau_ramp explicitly, with its
+        # reasoning in the source field, and ic.validated_by remains the real answer.
+        return {"kind": kind, "k_ramp": 0.03 * val(self.vref) / dil_total,
+                "tau_ramp": 10 / fsw, "fc": fc, "ripple_cancellation": k_int}
 
     def controller(self):
         cd, fsw = self.comp, val(self.fsw)
@@ -519,16 +569,26 @@ class Context:
         if cd["kind"] == "peak_current":
             return cv.PeakCurrentMode(self.common(), fsw=fsw, comp=cd["comp"], r_i=cd["r_i"],
                                       slope_v_per_s=cd["slope"], i_peak_limit=g("i_peak_limit", math.inf),
-                                      t_dead=val(self.pd("ic", "t_dead", "dead time")))
+                                      t_dead=val(self.pd("ic", "t_dead", "dead time")),
+                                      phases=self.phases)
         if cd["kind"] == "voltage_mode":
             return cv.VoltageMode(self.common(), fsw=fsw, comp=cd["comp"], v_ramp=1.0,
                                   i_peak_limit=g("i_peak_limit", math.inf),
-                                  t_dead=val(self.pd("ic", "t_dead", "dead time")))
-        i_lim = g("i_valley_limit", g("i_peak_limit", 1.5 * val(self.op["iout_max"])))
+                                  t_dead=val(self.pd("ic", "t_dead", "dead time")),
+                                  phases=self.phases)
+        # the valley limit is one leg's, so the fallback is one leg's share of the load
+        i_lim = g("i_valley_limit", g("i_peak_limit", 1.5 * self.iout_phase))
+        # ic.ki closes the slow DC-correction loop a digitally trimmed constant-on-time
+        # controller runs on top of the ripple comparator. Without it the model settles
+        # wherever the ripple puts it -- a percent or two high -- which is the classic COT
+        # valley offset and not what a part that advertises a millivolt-level DC accuracy
+        # does. 0 (the default) keeps the plain ripple-mode behaviour.
         return cv.COT(self.common(), fsw=fsw, vout_set=self.vout_set,
                       t_off_min=val(self.pd("ic", "t_off_min", "minimum off-time")), i_valley_limit=i_lim,
-                      k_ramp=cd["k_ramp"], tau_ramp=cd["tau_ramp"], t_on_min=g("t_on_min", 0.0),
-                      t_dead=val(self.pd("ic", "t_dead", "dead time")))
+                      k_ramp=cd["k_ramp"], tau_ramp=g("tau_ramp", cd["tau_ramp"]),
+                      t_on_min=g("t_on_min", 0.0),
+                      t_dead=val(self.pd("ic", "t_dead", "dead time")), phases=self.phases,
+                      ki=g("ki", 0.0))
 
     def make(self, vin, load, en=None, v0=None, il0=None, v0_in=None, cond=None):
         ctrl = self.controller()
@@ -536,11 +596,14 @@ class Context:
         if running:
             ctrl.state, ctrl.vref_now, ctrl.pulsed = "run", val(self.vref), True
             if isinstance(ctrl, cv.COT):
-                ctrl.phase, ctrl.il_lp = "ls", il0 or 0.0
+                ctrl.phase, ctrl.il_lp = "ls", (il0 or 0.0) / self.phases
         sim = cv.Sim(self.plant, ctrl, vin=vin, load=load, en=en, fsw_hint=val(self.fsw), dt=self.cl_dt,
                      v0_out=v0 or 0.0, v0_in=v0_in)
         if running and il0:
-            sim.x[0], sim.idle = il0, False
+            # il0 is the total the output is drawing; the legs carry a share each
+            for k in range(sim.n):
+                sim.x[k] = il0 / sim.n
+            sim.idle = [False] * sim.n
         return sim
 
     @cached_property
@@ -617,9 +680,11 @@ class Context:
         except Missing:
             ln = None
         r_cu = (ln.r_sw_ohm + ln.r_out_ohm + ln.r_gnd_ohm) if ln else 0.0
+        # iout is the TOTAL load; losses.Operating divides it between the phases itself
         return losses.Operating(vin=vin, vout=self.vout_set, iout=iout, fsw=val(self.fsw), l_h=val(self.L),
                                 ambient_c=ambient, r_dcr=val(self.pd("inductor", "dcr", "inductor DCR")),
-                                r_copper=r_cu, r_copper_in=(ln.r_in_ohm + ln.r_hot_ohm) if ln else 0.0)
+                                r_copper=r_cu, r_copper_in=(ln.r_in_ohm + ln.r_hot_ohm) if ln else 0.0,
+                                phases=self.phases)
 
     @property
     def ambient(self) -> Param:
@@ -756,19 +821,33 @@ def r06(ctx):
     return chk, {"Loop gain": fig}
 
 
+def _eta_detail(b) -> str:
+    return ", ".join(f"{k.replace('ic:', 'IC ')} {v * 1e3:.0f} mW" for k, v in b.parts.items() if v > 0)
+
+
 def r07(ctx):
+    """PEAK efficiency: the best point over the modelled load range, which is what a
+    peak-efficiency requirement asks for. Full load is a separate requirement and a
+    separate check (``r07_full``) -- comparing the full-load number against a peak limit
+    was the old behaviour and it understated the design."""
     eta_min = ctx.limit("Efficiency", "min", 0.85)
     ps, amb = ctx.stage(), val(ctx.ambient)
     need(**{"ic.rds_hs": ps.rds_hs, "ic.rds_ls": ps.rds_ls})
-    budget_eta = {(v, i): losses.budget(ps, ctx.operating(v, i, amb))[1] for v in ctx.vins for i in ctx.loads}
-    io = val(ctx.op["iout_max"])
+    budgets = {(v, i): losses.budget(ps, ctx.operating(v, i, amb)) for v in ctx.vins for i in ctx.loads}
+    budget_eta = {k: e for k, (_, e) in budgets.items()}
     subs = []
     for v in (val(ctx.op["vin_nom"]), val(ctx.op["vin_max"])):
-        c, _, _ = losses.efficiency_checks(ps, ctx.operating(v, io, amb), eta_min=eta_min,
-                                           inputs=ctx.power_inputs())
-        sp = ctx.grid[(v, ctx.loads[-1])]["eff"]
-        c[0].result += f"; switched transient {sp:.1%}"
-        subs.append(c[0])
+        best = max(ctx.loads, key=lambda i: budget_eta[(v, i)])
+        eta, b = budget_eta[(v, best)], budgets[(v, best)][0]
+        sw = {i: ctx.grid[(v, i)]["eff"] for i in ctx.loads}
+        sw_best = max(sw, key=sw.get)
+        subs.append(check(f"Peak efficiency at {v:g} V", f">= {val(eta_min):.1%} at its best load",
+                          f"{eta:.1%} at {best:g} A (loss {b.p_loss * 1e3:.0f} mW: {_eta_detail(b)}); "
+                          f"switched transient peaks at {sw[sw_best]:.1%} at {sw_best:g} A",
+                          eta >= val(eta_min), "loss budget at every modelled load, the best taken",
+                          ctx.power_inputs() | {"efficiency limit": eta_min},
+                          missing_model=("missing: " + ", ".join(b.missing)) if b.missing else "",
+                          value=eta, limit=val(eta_min), sense="min"))
     lo = min(min(budget_eta.values()), min(r["eff"] for r in ctx.grid.values()), val(eta_min)) * 100
     ymin = max(0.0, 10 * math.floor((lo - 5) / 10))
     panels = [{"title": "Loss budget", "ylabel": "efficiency (%)", "legend_title": "load current", "ymin": ymin,
@@ -782,6 +861,92 @@ def r07(ctx):
     return subs, {"Efficiency vs input voltage": fig}
 
 
+def r07_full(ctx):
+    """Efficiency at the rated load, which a peak-efficiency requirement does not cover."""
+    eta_min = ctx.limit("Full-load efficiency", "min", 0.85)
+    ps, amb = ctx.stage(), val(ctx.ambient)
+    need(**{"ic.rds_hs": ps.rds_hs, "ic.rds_ls": ps.rds_ls})
+    io = val(ctx.op["iout_max"])
+    subs = []
+    for v in (val(ctx.op["vin_nom"]), val(ctx.op["vin_max"])):
+        b, eta = losses.budget(ps, ctx.operating(v, io, amb))
+        sp = ctx.grid[(v, ctx.loads[-1])]["eff"]
+        subs.append(check(f"Full-load efficiency at {v:g} V", f">= {val(eta_min):.1%} at {io:g} A",
+                          f"{eta:.1%} (loss {b.p_loss * 1e3:.0f} mW: {_eta_detail(b)}); "
+                          f"switched transient {sp:.1%}",
+                          eta >= val(eta_min), "loss budget at the rated load",
+                          ctx.power_inputs() | {"efficiency limit": eta_min},
+                          missing_model=("missing: " + ", ".join(b.missing)) if b.missing else "",
+                          value=eta, limit=val(eta_min), sense="min"))
+    return subs, {}
+
+
+def r_balance(ctx):
+    """Phase current balance: how far each leg's average current sits from their mean,
+    over the whole (Vin x load) grid. One phase is balanced by definition, and the check
+    says so rather than claiming a result."""
+    tol = ctx.limit("Phase current balance", "max_spread", 0.05)
+    if ctx.phases == 1:
+        return [check("Phase current balance", "n/a", "the design is single-phase: there is nothing to share",
+                      None, "phase count from design.phases",
+                      {"phase count": ctx.pd("design", "phases", "phase count")})], {}
+    rows = [(v, i, ctx.grid[(v, i)]) for v in ctx.vins for i in ctx.loads]
+    worst_v, worst_i, worst = max(rows, key=lambda r: r[2].get("il_spread", 0.0))
+    spread = worst.get("il_spread", 0.0)
+    legs = ", ".join(f"{x:.2f} A" for x in worst.get("il_phase_avg", []))
+    c = check("Phase current balance", f"spread <= {val(tol):.0%} of the mean leg current",
+              f"worst {spread:.2%} at {worst_v:g} V, {worst_i:g} A (legs {legs})",
+              spread <= val(tol), "switched transient at every modelled operating point, "
+              "each leg's average inductor current over the last switching cycles",
+              ctx.power_inputs() | {"balance limit": tol},
+              value=spread, limit=val(tol), sense="max")
+    fig = figures.metric_vs_x(ctx.fig / "r_balance.png", ctx.vins,
+                              [{"title": "Phase current spread", "ylabel": "spread (% of mean leg current)",
+                                "legend_title": "load current",
+                                "series": _ser(ctx, "il_spread", 100), "limit": val(tol) * 100,
+                                "limit_label": f"limit {val(tol):.0%}", "ymin": 0.0}],
+                              xlabel="input voltage (V)", title="Phase current balance vs input voltage")
+    return [c], {"Phase current balance": fig}
+
+
+def r_interleave(ctx):
+    """Phase interleaving: where each leg's switch node rises relative to leg 0, measured
+    from the switched transient. The target is 1/n of a period between legs.
+
+    This measures the MODEL's gate timing, which came from the design's phase count. It is
+    evidence that the testbench is interleaved, not independent evidence that the built
+    board will be: that depends on how the controller is configured, which is a part-
+    selection decision, not a simulation result."""
+    if ctx.phases == 1:
+        return [check("Phase interleaving", "n/a", "the design is single-phase", None,
+                      "phase count from design.phases",
+                      {"phase count": ctx.pd("design", "phases", "phase count")})], {}
+    want = 1.0 / ctx.phases
+    tol = val(ctx.limit("Phase interleaving", "max_error", 0.05))     # fraction of a period
+    rows = [(v, i, ctx.grid[(v, i)].get("phase_lag_frac")) for v in ctx.vins for i in ctx.loads]
+    rows = [r for r in rows if r[2]]
+    if not rows:
+        return [check("Phase interleaving", f"{want * 360:.0f} deg between legs",
+                      "the transient did not resolve a switch-node edge on every leg", None,
+                      "switch-node rising edges in the switched transient",
+                      ctx.power_inputs())], {}
+
+    def err(lags):
+        return max(abs(x - k * want) for k, x in enumerate(lags))
+
+    worst_v, worst_i, lags = max(rows, key=lambda r: err(r[2]))
+    e = err(lags)
+    shown = ", ".join(f"leg {k + 1} at {x * 360:.1f} deg" for k, x in enumerate(lags))
+    return [check("Phase interleaving", f"{want * 360:.0f} deg between legs "
+                  f"(within {tol * 360:.0f} deg)",
+                  f"worst {e * 360:.1f} deg from nominal at {worst_v:g} V, {worst_i:g} A ({shown})",
+                  e <= tol, "switch-node rising edges in the switched transient, against leg 1",
+                  ctx.power_inputs(),
+                  to_complete="this is the modelled gate timing; the built board's interleaving "
+                              "depends on the controller's configuration",
+                  value=e, limit=tol, sense="max")], {}
+
+
 def r08(ctx):
     ps = ctx.stage()
     amb = ctx.ambient
@@ -790,7 +955,8 @@ def r08(ctx):
     subs, b, _ = losses.efficiency_checks(ps, ctx.operating(vin, io, val(amb)), inputs=ctx.power_inputs() | {"ambient": amb})
     subs = [c for c in subs if "junction" in c.name]
     if ps.theta_ja is None:
-        subs = [check("IC junction temperature", f"<= {val(ps.tj_max):.0f} °C", f"{b.p_ic * 1e3:.0f} mW in the IC; "
+        subs = [check("IC junction temperature", f"<= {val(ps.tj_max):.0f} °C",
+                      f"{b.p_ic_each * 1e3:.0f} mW in one package; "
                       "no theta_JA to turn it into a temperature", None, "Tj = Ta + P_ic theta_JA",
                       {"ambient": amb}, to_complete="the IC's theta_JA (ic.theta_ja) from its datasheet")]
     charts = {"Losses at Vin max, full load": figures.bars(
@@ -798,8 +964,12 @@ def r08(ctx):
         [v * 1e3 for v in b.parts.values() if v > 0], title=f"Losses at {vin:g} V, {io:g} A", xlabel="mW")}
     thermal = getattr(ctx.backend, "board_thermal", None)
     if ctx.board is not None and thermal is not None:
-        p_l = b.parts.get("inductor copper", 0.0) + b.parts.get("inductor core", 0.0)
-        watts = {ctx.refs("ic"): b.p_ic} | ({ctx.refs("inductor"): p_l} if p_l else {})
+        # the budget totals every phase; a reference names ONE device, so place one
+        # device's share. With more than one phase the other legs' parts are not placed:
+        # the inputs carry a single reference per role.
+        n = ctx.phases
+        p_l = (b.parts.get("inductor copper", 0.0) + b.parts.get("inductor core", 0.0)) / n
+        watts = {ctx.refs("ic"): b.p_ic_each} | ({ctx.refs("inductor"): p_l} if p_l else {})
         res = thermal(val(amb), watts, png=str(ctx.fig / "r08_board_temperature.png"))
         charts["Board temperature"] = res["png"]
         for c in res["checks"]:
@@ -908,7 +1078,7 @@ def s01(ctx):
 def s02(ctx):
     ind = ctx.d.get("inductor") or {}
     curve = ind.get("l_vs_i") or {}
-    io = val(ctx.op["iout_max"])
+    io = ctx.iout_phase          # one inductor per phase: it carries iout/phases, not iout
     il_peak = max(r["il_peak"] for r in ctx.grid.values())
     lim = ctx.p("ic", "i_peak_limit", "A", "IC peak current limit")
     peak = Param(val(lim), "A", lim.source, "IC current limit") if lim else \
@@ -1016,14 +1186,27 @@ def s06(ctx):
     # capacitors' RMS also carries the switching-edge current the closed form leaves out)
     v, i = val(ctx.op["vin_nom"]), ctx.loads[-1]
     r = ctx.grid[(v, i)]
-    dil = bk.inductor_ripple_pp(v, ctx.vout_set, val(ctx.L), val(ctx.fsw))
-    rows = [("inductor ripple", r["il_pp"], dil), ("inductor peak", r["il_peak"], i + dil / 2)]
+    # il_pp and il_peak are one leg's, so the closed form has to be one leg's too: the DC
+    # term is the load divided between the phases, the ripple triangle is per inductor
+    i_leg = i / ctx.phases
+    # the switched transient carries the conduction drops, so the closed form has to as
+    # well or the two disagree by the drops alone -- which at 1 V and tens of amps per leg
+    # is about a tenth of the off-state volt-seconds, i.e. the whole tolerance
+    ps = ctx.stage()
+    dil = bk.inductor_ripple_pp_loaded(
+        v, ctx.vout_set, val(ctx.L), val(ctx.fsw), i_leg,
+        r_hs=val(ps.rds_hs) if ps.rds_hs is not None else 0.0,
+        r_ls=val(ps.rds_ls) if ps.rds_ls is not None else 0.0,
+        r_dcr=val(ctx.pd("inductor", "dcr", "inductor DCR")))
+    rows = [("inductor ripple", r["il_pp"], dil), ("inductor peak", r["il_peak"], i_leg + dil / 2)]
     errs = [abs(s - c) / c for _, s, c in rows]
     worst = max(errs)
     c = check("Transient against closed form", "agree within 10 %",
               "; ".join(f"{n}: transient {s:.3f} A, closed form {cf:.3f} A ({e:.1%})" for (n, s, cf), e in zip(rows, errs)),
-              worst <= 0.10, "two independent methods at Vin nominal, full load",
-              {"L": ctx.L, "fSW": ctx.fsw, "Vin": ctx.op["vin_nom"]}, value=worst, limit=0.10)
+              worst <= 0.10, "two independent methods at Vin nominal, full load, the closed form "
+              "carrying the same conduction drops as the transient",
+              {"L": ctx.L, "fSW": ctx.fsw, "Vin": ctx.op["vin_nom"],
+               "RDS(on) high side": ps.rds_hs, "RDS(on) low side": ps.rds_ls}, value=worst, limit=0.10)
     fig = figures.bars(ctx.fig / "s06_validation.png", [n for n, _, _ in rows], [e * 100 for e in errs],
                        title=f"Transient vs closed form at Vin {v:g} V, {i:g} A", xlabel="disagreement (%)",
                        limit=10.0, limit_label="10 %")
@@ -1052,12 +1235,23 @@ def slots(ctx) -> list[Slot]:
         Slot(rid("Loop stability", "R-06"), "Loop stability", "loop gain by injection", ["Loop gain"], r06,
              "phase and gain margin"),
         Slot(rid("Efficiency", "R-07"), "Efficiency", "loss budget and switched transient",
-             ["Efficiency vs input voltage"], r07, "efficiency limit"),
+             ["Efficiency vs input voltage"], r07, "peak efficiency limit"),
         Slot(rid("Thermal", "R-08"), "Thermal", "loss budget, theta_JA and board thermal solve",
              ["Losses at Vin max, full load", "Board temperature"], r08, "temperature limits"),
         Slot(rid("Short-circuit protection", "R-09"), "Short-circuit protection", "closed-loop overload and short",
              ["Overload and output short"], r09, "peak current within Isat; recovers"),
     ]
+    # requirements that only exist in some specifications: a slot each when the category is
+    # there, so nothing goes unchecked merely because the standard nine do not name it
+    for cat, name, fn, charts, crit in (
+            ("Full-load efficiency", "Full-load efficiency", r07_full, [], "efficiency at the rated load"),
+            ("Phase current balance", "Phase current balance", r_balance, ["Phase current balance"],
+             "each leg within the stated spread"),
+            ("Phase interleaving", "Phase interleaving", r_interleave, [], "legs 1/n of a period apart")):
+        r_, rec = ctx.req(cat, None)
+        if rec is not None:
+            out.append(Slot(r_, name, "switched transient over Vin x load" if fn is not r07_full
+                            else "loss budget at the rated load", charts, fn, crit))
     for cat, short in OPTIONAL:
         r_, rec = ctx.req(cat, None)
         if rec is not None:
@@ -1183,6 +1377,10 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
             or _num(text, r"of\s*(\d+(?:\.\d+)?)\s*V"))
     iout = _num(head, r"(\d+(?:\.\d+)?)\s*A\b") or _num(text, r"(\d+(?:\.\d+)?)\s*A\s*(?:max|maximum|load|out)")
     vnom = _num(text, r"(\d+(?:\.\d+)?)\s*V\s*nominal")
+    # "two-phase", "2-phase", "dual phase": the topology requirement says how many legs
+    words = {"single": 1, "one": 1, "two": 2, "dual": 2, "three": 3, "four": 4, "six": 6}
+    mp = re.search(r"(single|one|two|dual|three|four|six|\d+)[-\s]phase", text, re.I)
+    phases = (words.get(mp.group(1).lower()) or int(mp.group(1))) if mp else None
     src_spec = (f"design/records/01_specification.json rev {spec.get('revision')} (accepted)"
                 if spec.get("status") == dsn.ACCEPTED else "")
     tr = reqs.get(_key("Load transient"))
@@ -1211,7 +1409,12 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
             "Thermal": {"tj_max": lim("Thermal", r"Tj\s*[≤<=]+\s*(?:Tj,max\s*[−-]\s*\d+\s*°C\s*\(e\.g\.\s*[≤<=]+\s*)?(\d+)",
                                       1, "°C"),
                         "ambient": cond("Thermal", r"Ta\s*(\d+(?:\.\d+)?)\s*°C", "°C")},
-            "Line transient": {"max_dev": lim("Line transient", r"±\s*(\d+(?:\.\d+)?)\s*%", 0.01)},
+            "Full-load efficiency": {"min": lim("Full-load efficiency", r"[≥>=]+\s*(\d+(?:\.\d+)?)\s*%", 0.01)},
+            # "within +/-5% of the mean": the full spread between the legs is twice that
+            "Phase current balance": {"max_spread": lim("Phase current balance",
+                                                        r"(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?)\s*%", 0.02)},
+            "Phase interleaving": {"max_error": _entry(unit="fraction of a period")},
+            "Line transient": {"max_dev": lim("Line transient", r"(?:±|\+/-|\+-)\s*(\d+(?:\.\d+)?)\s*%", 0.01)},
             "Light-load behaviour": {"ripple": lim("Light-load behaviour", r"(\d+(?:\.\d+)?)\s*mV", 1e-3, "V")},
         },
         "refs": {k: refs.get(k) for k in ("ic", "ic_vin", "ic_gnd", "ic_sw", "inductor", "cin", "cout", "r_top",
@@ -1225,7 +1428,11 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
                    ("t_ss", "s"), ("uvlo_on", "V"), ("uvlo_off", "V"), ("t_on_min", "s"), ("t_off_min", "s"),
                    ("t_dead", "s"), ("t_edge", "s"), ("c_sw", "F"), ("t_rise", "s"), ("t_fall", "s"),
                    ("vin_abs_max", "V"), ("sw_abs_max", "V"), ("sw_abs_min", "V"), ("sw_abs_min_duration", "s"),
-                   ("theta_ja", "K/W"), ("tj_max", "°C"), ("iq", "A"), ("qg_total", "C"))}},
+                   ("theta_ja", "K/W"), ("tj_max", "°C"), ("iq", "A"), ("qg_total", "C"),
+                   # loss terms a datasheet may give only as a curve, and the DC-correction
+                   # gain of a digitally trimmed constant-on-time controller
+                   ("coss_hs", "F"), ("coss_ls", "F"), ("vf_body", "V"), ("ki", "1/s"),
+                   ("tau_ramp", "s"))}},
         "inductor": {"mpn": None, "l_vs_i": {"points": None, "source": ""},
                      **{k: _entry(unit=u) for k, u in (("dcr", "ohm"), ("dcr_max", "ohm"), ("tol", ""),
                                                        ("isat", "A"), ("irms", "A"), ("irms_rise", "K"))}},
@@ -1234,7 +1441,8 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
                            "dc_bias": {"points": None, "source": ""}}
                        for r in (refs.get("cin") or []) + (refs.get("cout") or [])},
         "source": {"r": _entry(unit="ohm"), "l": _entry(unit="H")},
-        "design": {"resistor_tol_pct": _entry(unit="%"), "er": _entry(unit="")},
+        "design": {"resistor_tol_pct": _entry(unit="%"), "er": _entry(unit=""),
+                   "phases": _entry(phases, "", src_spec if phases else "")},
     }
 
     def merge(new, have):
