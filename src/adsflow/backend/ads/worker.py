@@ -714,15 +714,33 @@ def pin_positions(req: dict) -> dict:
 
 
 def set_fields(req: dict) -> dict:
+    """Annotations go to props; a key naming one of the cell's PARAMETERS is the
+    component's simulated value and goes there instead.
+
+    An R/L/C cell's value is the parameter named after the cell, and that is what the
+    netlist and every check read. Writing "L" as a prop created a second, inert field
+    called L beside a component that still carried its old inductance: the schematic
+    said one thing and the simulation did another, with nothing to show for it.
+    """
     de, _ = _de()
     design = _design(req, "schematic", EDIT)
+    changed = {"parameters": [], "fields": []}
     with de.db.Transaction(design) as tr:
         inst = design.instances[req["ref"]]
+        try:
+            params = set(inst.parameters.keys())
+        except Exception:
+            params = set()
         for key, v in req["fields"].items():
-            _set_prop(inst, key, str(v))
+            if key in params:
+                _set_param(inst, key, str(v))
+                changed["parameters"].append(key)
+            else:
+                _set_prop(inst, key, str(v))
+                changed["fields"].append(key)
         tr.commit()
     design.save_design()
-    return {"ref": req["ref"]}
+    return {"ref": req["ref"], **changed}
 
 
 # ── the board (stage 4) ───────────────────────────────────────────────────────

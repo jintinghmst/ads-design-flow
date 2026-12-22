@@ -100,19 +100,34 @@ def stability(make, conditions: list[dict], freqs, amplitude, *, pm_min: Param, 
                  inputs | _model(sim) | {"PM limit": pm_min}, value=worst_pm, limit=val(pm_min), sense="min",
                  missing_model="" if sim.c.c.validated_by else "controller model not validated",
                  to_complete="" if None not in pms else "a condition had no 0 dB crossing in the swept range")]
-    gm_txt = (f"{min(gms):.1f} dB worst" if gms else "phase did not reach -180° in the swept range")
+    # No -180 crossing can mean two different things, and they are not both "unknown":
+    # if every usable point ABOVE the crossover stays clear of -180, the gain may rise
+    # without limit before the loop goes unstable, and the margin is unbounded.
+    unb = [m for _, m, _ in ccm if m.get("gain_margin_unbounded")]
+    fmax = min((m["f_max_hz"] for _, m, _ in ccm if m.get("f_max_hz")), default=None)
+    if gms:
+        gm_txt, gm_ok, gm_val = f"{min(gms):.1f} dB worst", min(gms) >= val(gm_min), min(gms)
+    elif unb and len(unb) == len(ccm):
+        gm_txt = ("unbounded: the phase stays clear of -180° at every usable point above the "
+                  f"crossover, up to {fmax / 1e3:.0f} kHz, so there is no finite gain margin to "
+                  "exceed" if fmax else "unbounded above the crossover")
+        gm_ok, gm_val = True, None
+    else:
+        gm_txt, gm_ok, gm_val = "phase did not reach -180° in the swept range", None, None
     out.append(check("Loop gain margin over corners", f">= {val(gm_min):.0f} dB", gm_txt,
-                     (min(gms) >= val(gm_min)) if gms else None, "loop gain by series injection",
-                     inputs | _model(sim) | {"GM limit": gm_min}, value=min(gms) if gms else None,
+                     gm_ok, "loop gain by series injection",
+                     inputs | _model(sim) | {"GM limit": gm_min}, value=gm_val,
                      limit=val(gm_min), sense="min",
                      missing_model="" if sim.c.c.validated_by else "controller model not validated",
-                     to_complete="" if gms else "extend the sweep towards fsw/2 to find the -180° point"))
+                     to_complete="" if (gms or gm_ok) else "no -180° crossing in the swept range; widen it DOWNWARD "
+                               "(settings.stability_low_div) -- a loop that is already near -180° at the "
+                               "lowest swept point crosses below the window, not above it"))
     return out, table
 
 
 def load_step(make, vin: float, i0: float, i1: float, slew: Param, *, v_target: Param, max_dev: Param,
               settle_band: Param, max_settle: Param, period: float, inputs: dict, t_after: float = 200e-6,
-              waves: dict | None = None) -> list:
+              waves: dict | None = None, window: tuple | None = None, max_pp: Param | None = None) -> list:
     out = []
     for a, b, tag in ((i0, i1, "up"), (i1, i0, "down")):
         sim = make(vin, cv.Load.step(a, b, 0.0, val(slew)), v0=val(v_target), il0=a)
@@ -136,6 +151,28 @@ def load_step(make, vin: float, i0: float, i1: float, slew: Param, *, v_target: 
                          {"deviation limit": max_dev, "settling limit": max_settle, "slew": slew},
                          value=dev_frac, limit=val(max_dev),
                          missing_model="" if sim.c.c.validated_by else "controller model not validated"))
+        # A transient requirement normally states an ABSOLUTE window and a peak-to-peak
+        # bound as well as a deviation. Those are separate criteria and need their own
+        # value/limit pairs, or they sit in the requirement text and are never scored --
+        # this design ran 26 % over its peak-to-peak bound with nothing reporting it.
+        miss = "" if sim.c.c.validated_by else "controller model not validated"
+        if window is not None:
+            lo, hi = window
+            outside = max(val(lo) - tr["v_min"], tr["v_max"] - val(hi), 0.0)
+            out.append(check(f"Load step {a:g}→{b:g} A, absolute window",
+                             f"within {val(lo):.3f} - {val(hi):.3f} V",
+                             f"min {tr['v_min']:.3f} V, max {tr['v_max']:.3f} V"
+                             + (f" ({outside * 1e3:.1f} mV outside)" if outside > 0 else " (inside)"),
+                             outside <= 0.0, "closed-loop switched simulation",
+                             inputs | _model(sim) | {"lower limit": lo, "upper limit": hi},
+                             value=outside, limit=0.0, sense="max", missing_model=miss))
+        if max_pp is not None:
+            pp = tr["v_max"] - tr["v_min"]
+            out.append(check(f"Load step {a:g}→{b:g} A, peak-to-peak",
+                             f"<= {val(max_pp) * 1e3:.0f} mVpp", f"{pp * 1e3:.1f} mVpp",
+                             pp <= val(max_pp), "closed-loop switched simulation",
+                             inputs | _model(sim) | {"peak-to-peak limit": max_pp},
+                             value=pp, limit=val(max_pp), sense="max", missing_model=miss))
     return out
 
 
@@ -259,6 +296,12 @@ def faults(make, vin: float, *, i_overload: float, r_short: float, i_sat: Param,
         sim.load = fault
         w1 = sim.run(t_ev + t_fault, record_every=2)
         sim.load = cv.Load.current(0.5)
+        # A protection that hiccups only comes back after its restart delay. Watching for a
+        # shorter time than that and calling the result "did NOT recover" measures the window,
+        # not the converter: with a 12.5 ms delay and a 3 ms window it could never recover.
+        hic = getattr(sim.c.c, "hiccup_off", None)
+        if hic and math.isfinite(hic):
+            t_after = max(t_after, 2.2 * hic)
         w2 = sim.run(sim.t + t_after, record_every=4)
         if waves is not None:
             waves[label] = (w1, w2, t_ev)
@@ -277,14 +320,31 @@ def faults(make, vin: float, *, i_overload: float, r_short: float, i_sat: Param,
         # a core does not care which way the flux points, so reverse current is judged
         # against the same saturation rating
         worst = max(i_pk, abs(i_rev))
+        # Two criteria, two sub-checks. `meets` is derived from value/limit alone, so a
+        # criterion folded into the ok flag but left out of that pair is invisible to the
+        # gate and to the summary chart: the check reads "meets" while failing. Anything
+        # worth judging needs its own value and limit.
         out.append(check(f"{label.capitalize()} response",
-                         f"|inductor current| <= Isat {val(i_sat):.1f} A through the fault and its "
-                         f"removal; output stays below {v_cap:.2f} V; recovers",
-                         f"peak I_L {i_pk:.2f} A, reverse {i_rev:.2f} A; output peak {v_pk:.3f} V; "
-                         f"protection events {ev[:6]}; "
+                         f"|inductor current| <= Isat {val(i_sat):.1f} A through the fault and "
+                         f"its removal; recovers",
+                         f"peak I_L {i_pk:.2f} A, reverse {i_rev:.2f} A; protection events {ev[:6]}; "
                          f"{'recovered' if rec else 'did NOT recover'} after removal",
-                         worst <= val(i_sat) and v_pk <= v_cap and rec,
+                         worst <= val(i_sat) and rec,
                          "closed-loop switched simulation, fault and removal windows",
                          inputs | _model(sim) | {"Isat": i_sat}, value=worst, limit=val(i_sat),
                          missing_model=miss))
+        out.append(check(f"{label.capitalize()} recovery",
+                         f"back within 1 % of {val(v_target):.3f} V after the fault clears",
+                         f"{w2.vload[m].mean():.4f} V averaged over the last 100 us"
+                         + (f"; protection hiccup, {hic * 1e3:.1f} ms restart delay" if hic and math.isfinite(hic) else ""),
+                         rec, "closed-loop switched simulation, after the fault is removed",
+                         inputs | _model(sim) | {"V_out target": v_target},
+                         value=abs(w2.vload[m].mean() / val(v_target) - 1.0), limit=0.01,
+                         sense="max", missing_model=miss))
+        out.append(check(f"{label.capitalize()} output excursion",
+                         f"<= {v_cap:.2f} V through the fault and its removal",
+                         f"output peak {v_pk:.3f} V",
+                         v_pk <= v_cap, "closed-loop switched simulation, fault and removal windows",
+                         inputs | _model(sim) | {"V_out target": v_target},
+                         value=v_pk, limit=v_cap, sense="max", missing_model=miss))
     return out

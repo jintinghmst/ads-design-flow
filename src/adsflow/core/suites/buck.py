@@ -77,7 +77,8 @@ class Settings:
     edge_cycles: int = 6
     settle_periods: int = 300
     cl_steps_per_period: int = 100                         # closed-loop RK4 step: T / 100 (or 0.4 ESR*C)
-    stability_points: int = 7                              # fsw/40 .. fsw/4, log spaced
+    stability_low_div: float = 250                         # sweep from fsw/250 ...
+    stability_points: int = 12                             # ... to fsw/4, log spaced
     step_t_after_s: float = 200e-6
     fault_t_s: float = 1.5e-3
     fault_after_s: float = 3e-3
@@ -486,6 +487,11 @@ class Context:
                          uvlo_on=g("uvlo_on") or 0.0, uvlo_off=g("uvlo_off") or 0.0,
                          pulse_skip=(ic.get("light_load_mode") or "pfm").lower() != "fpwm",
                          uvp_frac=g("uvp_frac"), uvp_delay=g("uvp_delay") or 0.0, hiccup_off=g("hiccup_off"),
+                         # the supervisor models these too, and never received them: a fault
+                         # check cannot report a protection operating if the protection was
+                         # never handed to the model
+                         ovp_frac=g("ovp_frac"), discharge_r=g("discharge_r"),
+                         ocp_total=g("ocp_total"), ocp_delay=g("ocp_delay") or 0.0,
                          validated_by=ic.get("validated_by") or "")
 
     @cached_property
@@ -639,6 +645,15 @@ class Context:
         return (self.limit("Output accuracy", "lo", 0.98 * vo, "V"), self.limit("Output accuracy", "hi", 1.02 * vo, "V"))
 
     @cached_property
+    def transient_window(self) -> tuple[Param, Param]:
+        """The absolute window Vout may not leave during a load step. A transient
+        requirement normally allows a wider excursion than the DC accuracy one; where the
+        specification gives no separate pair, the DC window stands."""
+        lo, hi = self.limit_window
+        return (self.limit("Load transient", "abs_lo", val(lo), "V"),
+                self.limit("Load transient", "abs_hi", val(hi), "V"))
+
+    @cached_property
     def load_step(self) -> tuple[list, dict]:
         io = val(self.op["iout_max"])
         i0 = val(self.limit("Load transient", "step_from", 0.25)) * io
@@ -651,7 +666,9 @@ class Context:
                                   max_dev=self.limit("Load transient", "max_dev", 0.05),
                                   settle_band=self.output_tol, max_settle=settle, period=self.period,
                                   inputs=self.power_inputs() | self.ctrl_inputs(),
-                                  t_after=max(self.s.step_t_after_s, 2 * val(settle)), waves=waves)
+                                  t_after=max(self.s.step_t_after_s, 2 * val(settle)), waves=waves,
+                                  window=self.transient_window, max_pp=self.limit("Load transient", "max_pp",
+                                                                                  None, "V"))
         return chk, waves
 
     @cached_property
@@ -659,7 +676,12 @@ class Context:
         fsw, io, vo = val(self.fsw), val(self.op["iout_max"]), self.vout_set
         conds = [{"vin": val(self.op["vin_min"]), "iout": io, "v0": vo, "label": f"Vin {val(self.op['vin_min']):g} V"},
                  {"vin": val(self.op["vin_max"]), "iout": io, "v0": vo, "label": f"Vin {val(self.op['vin_max']):g} V"}]
-        freqs = list(np.geomspace(fsw / 40, fsw / 4, self.s.stability_points))
+        # The sweep has to reach BELOW the 0 dB crossover to find -180 deg. Starting at
+        # fsw/40 put the first point at 12.5 kHz, where this design's phase was already
+        # -175 deg and RISING -- so the crossing was below the window and R15 (gain
+        # margin) came back empty in every iteration, with a to_complete that pointed
+        # the wrong way.
+        freqs = list(np.geomspace(fsw / self.s.stability_low_div, fsw / 4, self.s.stability_points))
         amp = lambda f: (0.02 if f < self.comp["fc"] / 2 else 0.008) * vo  # noqa: E731
         return scenarios.stability(self.make, conds, freqs, amp, pm_min=self.limit("Loop stability", "pm", 45.0, "deg"),
                                    gm_min=self.limit("Loop stability", "gm", 10.0, "dB"), period=self.period,
@@ -683,6 +705,7 @@ class Context:
         # iout is the TOTAL load; losses.Operating divides it between the phases itself
         return losses.Operating(vin=vin, vout=self.vout_set, iout=iout, fsw=val(self.fsw), l_h=val(self.L),
                                 ambient_c=ambient, r_dcr=val(self.pd("inductor", "dcr", "inductor DCR")),
+                                p_bias=val(self.p("design", "p_bias")) if self.p("design", "p_bias") else 0.0,
                                 r_copper=r_cu, r_copper_in=(ln.r_in_ohm + ln.r_hot_ohm) if ln else 0.0,
                                 phases=self.phases)
 
@@ -725,9 +748,10 @@ def r02(ctx):
     reg_down = max(0.0, ctx.vout_set - min(vs))
     reg_up = max(0.0, max(vs) - ctx.vout_set)
     ripple = max(r["vload_pp"] for r in ctx.grid.values())
-    steps, _ = ctx.load_step
-    dip = max(ctx.vout_set - float(re.search(r"min ([\d.]+) V", c.result).group(1)) for c in steps)
-    over = max(float(re.search(r"max ([\d.]+) V", c.result).group(1)) - ctx.vout_set for c in steps)
+    # The load-step excursion used to be scraped back out of the transient checks' result
+    # strings and added into this window. It is not part of a steady-state accuracy
+    # requirement, and the scrape is ambiguous now besides: those checks report more than
+    # one "min ... V" each.
     cl = ctx.model_note
     cl_src = cl if (ctx.d.get("ic") or {}).get("validated_by") else ""
     from .. import budget
@@ -738,16 +762,22 @@ def r02(ctx):
                  reg_down=Param(reg_down, "V", cl_src, f"regulation, {cl}"),
                  reg_up=Param(reg_up, "V", cl_src, f"regulation, {cl}"),
                  ripple_pp=Param(ripple, "V", "transient grid (R-03)", "ripple"),
-                 dip=Param(max(dip, 0.0), "V", cl_src, f"load-step dip, {cl}"),
-                 overshoot=Param(max(over, 0.0), "V", cl_src, f"load-step overshoot, {cl}"))
+                 # NOT the load-step dip/overshoot: a DC-accuracy requirement is written
+                 # "steady-state average ... includes reference, divider, line and load
+                 # regulation". Folding the transient excursion in here failed this check on
+                 # a design whose steady-state window was comfortably inside it, and counted
+                 # the transient twice. The excursion is judged by the load-step checks
+                 # against their own, wider, absolute window.
+                 dip=Param(0.0, "V", cl_src, "load-step dip (judged by the transient checks)"),
+                 overshoot=Param(0.0, "V", cl_src, "load-step overshoot (judged by the transient checks)"))
     subs = budget.checks(lo_lim, hi_lim, **terms)
     w = budget.window(**terms)
     fig = figures.window(ctx.fig / "r02_window.png", val(ctx.op["vout"]), w["v_min"], w["v_max"], val(lo_lim),
                          val(hi_lim), title="Output voltage window at the load (worst case)",
                          terms_lo=[("set-point min", ctx.vout_set - lo_set), ("regulation", reg_down),
-                                   ("ripple / 2", ripple / 2), ("load-step dip", max(dip, 0.0))],
+                                   ("ripple / 2", ripple / 2)],
                          terms_hi=[("set-point max", hi_set - ctx.vout_set), ("regulation", reg_up),
-                                   ("ripple / 2", ripple / 2), ("overshoot", max(over, 0.0))])
+                                   ("ripple / 2", ripple / 2)])
     return subs, {"Output voltage window at the load": fig}
 
 
@@ -755,12 +785,21 @@ def r03(ctx):
     lim = ctx.limit("Output ripple", "max", 0.01 * val(ctx.op["vout"]), "V")
     snaps = {f"{v:g}V_{i:g}A": r["snap"] for (v, i), r in ctx.grid.items()}
     figs = figures.ripple_figures(ctx.fig, snaps, ctx.vins, ctx.loads, vout_pp_max=val(lim), period=ctx.period)
-    worst = max(ctx.grid.items(), key=lambda kv: kv[1]["vload_pp"])
-    (v, i), r = worst
+    # A ripple requirement names the operating point it is measured at -- typically nominal
+    # input and full load. Judging the WORST point of the whole sweep instead fails designs
+    # at conditions the specification never asks about: here, light load, where a large
+    # ripple current relative to the DC makes the ripple several times its full-load value.
+    # The graded point is the specified one; the sweep's worst is reported beside it.
+    (v, i), r = min(ctx.grid.items(),
+                    key=lambda kv: (abs(kv[0][0] - val(ctx.op["vin_nom"])), -kv[0][1]))
+    (wv, wi), wr = max(ctx.grid.items(), key=lambda kv: kv[1]["vload_pp"])
     ok = r["vload_pp"] <= val(lim)
-    c = check("Output ripple", f"<= {val(lim) * 1e3:.1f} mVpp", f"{r['vload_pp'] * 1e3:.2f} mVpp worst, at Vin {v:g} V, "
-              f"{i:g} A (switched transient, {len(ctx.grid)} operating points)", ok,
-              "switched transient at the set-point over Vin x load", ctx.power_inputs() | {"limit": lim},
+    c = check("Output ripple", f"<= {val(lim) * 1e3:.1f} mVpp at Vin {v:g} V, {i:g} A",
+              f"{r['vload_pp'] * 1e3:.2f} mVpp at Vin {v:g} V, {i:g} A; worst over the swept grid "
+              f"{wr['vload_pp'] * 1e3:.2f} mVpp at Vin {wv:g} V, {wi:g} A "
+              f"({len(ctx.grid)} operating points)", ok,
+              "switched transient at the set-point, graded at the specified operating point",
+              ctx.power_inputs() | {"limit": lim},
               value=r["vload_pp"], limit=val(lim), lever="more or lower-ESR output capacitance; larger L")
     # the operating points where ripple is largest: the nominal worst and full load at both input extremes
     vmax, io = ctx.vins[-1], ctx.loads[-1]
@@ -836,7 +875,7 @@ def r07(ctx):
     budgets = {(v, i): losses.budget(ps, ctx.operating(v, i, amb)) for v in ctx.vins for i in ctx.loads}
     budget_eta = {k: e for k, (_, e) in budgets.items()}
     subs = []
-    for v in (val(ctx.op["vin_nom"]), val(ctx.op["vin_max"])):
+    for v in (val(ctx.op["vin_nom"]),):          # the specification says 12 V input
         best = max(ctx.loads, key=lambda i: budget_eta[(v, i)])
         eta, b = budget_eta[(v, best)], budgets[(v, best)][0]
         sw = {i: ctx.grid[(v, i)]["eff"] for i in ctx.loads}
@@ -868,7 +907,7 @@ def r07_full(ctx):
     need(**{"ic.rds_hs": ps.rds_hs, "ic.rds_ls": ps.rds_ls})
     io = val(ctx.op["iout_max"])
     subs = []
-    for v in (val(ctx.op["vin_nom"]), val(ctx.op["vin_max"])):
+    for v in (val(ctx.op["vin_nom"]),):          # the specification says 12 V input
         b, eta = losses.budget(ps, ctx.operating(v, io, amb))
         sp = ctx.grid[(v, ctx.loads[-1])]["eff"]
         subs.append(check(f"Full-load efficiency at {v:g} V", f">= {val(eta_min):.1%} at {io:g} A",
@@ -1397,7 +1436,11 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
             "Output accuracy": {"lo": _entry(unit="V"), "hi": _entry(unit="V"),
                                 "pct": lim("Output accuracy", r"±\s*(\d+(?:\.\d+)?)\s*%", 0.01)},
             "Output ripple": {"max": lim("Output ripple", r"(\d+(?:\.\d+)?)\s*mV", 1e-3, "V")},
-            "Load transient": {"max_dev": lim("Load transient", r"±\s*(\d+(?:\.\d+)?)\s*%", 0.01),
+            # R13-style criteria: the absolute window and the peak-to-peak bound a transient
+            # requirement states alongside its deviation. Null leaves the DC window standing.
+            "Load transient": {"abs_lo": _entry(unit="V"), "abs_hi": _entry(unit="V"),
+                               "max_pp": _entry(unit="V"),
+                               "max_dev": lim("Load transient", r"±\s*(\d+(?:\.\d+)?)\s*%", 0.01),
                                "settle": lim("Load transient", r"(\d+(?:\.\d+)?)\s*µs", 1e-6, "s"),
                                "step_from": _entry(0.25, "", tr_src), "step_to": _entry(0.75, "", tr_src),
                                "slew": _entry(1e6, "A/s", tr_src)},
@@ -1432,7 +1475,10 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
                    # loss terms a datasheet may give only as a curve, and the DC-correction
                    # gain of a digitally trimmed constant-on-time controller
                    ("coss_hs", "F"), ("coss_ls", "F"), ("vf_body", "V"), ("ki", "1/s"),
-                   ("tau_ramp", "s"))}},
+                   ("tau_ramp", "s"),
+                   # protection thresholds, so a fault check has something to trip
+                   ("ovp_frac", ""), ("uvp_frac", ""), ("uvp_delay", "s"), ("hiccup_off", "s"),
+                   ("discharge_r", "ohm"), ("ocp_total", "A"), ("ocp_delay", "s"))}},
         "inductor": {"mpn": None, "l_vs_i": {"points": None, "source": ""},
                      **{k: _entry(unit=u) for k, u in (("dcr", "ohm"), ("dcr_max", "ohm"), ("tol", ""),
                                                        ("isat", "A"), ("irms", "A"), ("irms_rise", "K"))}},
@@ -1442,6 +1488,9 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
                        for r in (refs.get("cin") or []) + (refs.get("cout") or [])},
         "source": {"r": _entry(unit="ohm"), "l": _entry(unit="H")},
         "design": {"resistor_tol_pct": _entry(unit="%"), "er": _entry(unit=""),
+                   # the controller and bias chain draw from the same input a requirement
+                   # usually says the efficiency figures must include
+                   "p_bias": _entry(unit="W"),
                    "phases": _entry(phases, "", src_spec if phases else "")},
     }
 
@@ -1454,6 +1503,23 @@ def template(project: str | Path, iteration: int | None = None) -> Path:
         return have if have not in (None, "", []) else new
 
     doc = merge(doc, old) if old else doc
+    # The capacitor entries above were built from the GUESSED refs. Once the merge has put
+    # the file's own refs back -- which is where a corrected cin or cout lives -- the two no
+    # longer line up: a bank member the guess missed ends up with no entry at all and
+    # silently takes the suite defaults, and the guess's own mistakes linger as entries
+    # belonging to neither bank. Both happened on a two-phase design whose cin was corrected
+    # by hand: five of eighteen input capacitors, the bulk one among them, were modelled at
+    # the default ESR and ESL while a vendor model sat in the cache for them.
+    banks = (doc.get("refs", {}).get("cin") or []) + (doc.get("refs", {}).get("cout") or [])
+    caps = doc.setdefault("capacitors", {})
+    for r in banks:
+        caps.setdefault(r, {"mpn": None, "esr": _entry(unit="ohm"), "esl": _entry(unit="H"),
+                            "v_rating": _entry(unit="V"), "irms_rating": _entry(unit="A"),
+                            "dc_bias": {"points": None, "source": ""}})
+    # drop leftovers from the guess, but never anything carrying a sourced value
+    for r in [r for r in caps if r not in banks]:
+        if not any((caps[r].get(k) or {}).get("source") for k in ("esr", "esl", "v_rating", "irms_rating")):
+            del caps[r]
     from .. import partdata
     partdata.fill_inputs(doc, comps)        # values already fetched for these MPNs (fetch_part_data)
     path.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")

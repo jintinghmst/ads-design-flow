@@ -59,6 +59,9 @@ class Operating:
     r_copper: float = 0.0         # ohm, board copper in series with the load current (shared)
     r_copper_in: float = 0.0      # ohm, board copper carrying the input current (shared)
     phases: int = 1               # legs sharing the load, each with its own stage and inductor
+    p_bias: float = 0.0           # W from the input for the controller and the bias rails that
+                                  # feed it -- an efficiency requirement that says "including all
+                                  # onboard bias" is not answered without it
 
     @property
     def n(self) -> int:
@@ -138,6 +141,7 @@ def budget(ps: PowerStage, op: Operating, iterations: int = 30) -> tuple[LossBud
         b.parts["inductor copper"] = n * sq * op.r_dcr
         b.parts["inductor core"] = op.p_core
         b.parts["capacitor ESR"] = op.p_caps
+        b.parts["controller and bias"] = op.p_bias
         b.parts["board copper (output path)"] = op.iout ** 2 * op.r_copper
         pin_est = op.vout * op.iout + sum(b.parts.values())
         b.parts["board copper (input path)"] = (pin_est / op.vin) ** 2 * op.r_copper_in

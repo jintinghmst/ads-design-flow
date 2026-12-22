@@ -262,11 +262,34 @@ class BuckTestbench:
         leg 1's. [] when fewer than two edges resolve, or when a leg never rises."""
         if self.n_phases < 2:
             return []
-        mid = vin_avg / 2
+        # Schmitt rather than a single mid-level: the switch node rings after each edge, and
+        # a bare "crossed the midpoint" test counts the ringing as extra rises. With real
+        # capacitor ESR raising the ring's Q, that put leg 2 at 359.8 deg of a 180 deg
+        # interleave -- a measurement artefact reported as a design failure. Arm below 25 %
+        # of Vin, fire above 75 %, so only a genuine turn-on counts.
+        lo_th, hi_th = 0.25 * vin_avg, 0.75 * vin_avg
+
+        # ...and the rise has to STAY high. At light load the inductor current goes
+        # negative, so during dead time it charges the switch node all the way up to Vin:
+        # a real excursion, not ringing, and a second "rise" every cycle. The high-side
+        # turn-on holds the node up for the on-time (D*T, 8 % of a period here) where a
+        # dead-time fly-up lasts the dead time (~1.4 %), so requiring the node to stay
+        # above the threshold for 3 % of a period keeps one and drops the other.
+        dwell = 0.03 / self.fsw
 
         def rises(k):
-            hi = res[f"sw{self.suffix(k)}"][w] > mid
-            return tw[1:][hi[1:] & ~hi[:-1]]
+            v = res[f"sw{self.suffix(k)}"][w]
+            out, armed = [], True
+            for i in range(1, len(v)):
+                if armed and v[i] > hi_th:
+                    held = tw[(tw >= tw[i]) & (tw <= tw[i] + dwell)]
+                    idx = np.searchsorted(tw, held)
+                    if len(idx) and np.all(v[idx] > lo_th):
+                        out.append(tw[i])
+                        armed = False
+                elif not armed and v[i] < lo_th:
+                    armed = True
+            return np.array(out)
 
         ref = rises(0)
         if len(ref) < 2:

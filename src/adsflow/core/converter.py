@@ -177,6 +177,9 @@ class Common:
     uvp_delay: float = 0.0
     hiccup_off: float | None = None  # off time before restart after UVP
     ovp_frac: float | None = None    # high side held off above this fraction of vref
+    ocp_total: float | None = None   # A, total output over-current fault (NOT the per-phase clamp)
+    ocp_delay: float = 0.0           # s, blanking time before the fault is declared
+    ocp_average_tau: float = 20e-6   # s, averaging the fault threshold is compared against
     discharge_r: float | None = None # output discharge when disabled (ohm), if the IC has one
     validated_by: str = ""           # vendor waveform or bench data the model was matched to
 
@@ -205,6 +208,9 @@ class _Base:
         self.ls_n = [False] * self.n
         self.pulsed_n = [False] * self.n    # pre-bias safety is per leg
         self.t_uv = None
+        self.t_oc = None
+        self.i_avg = 0.0
+        self.t_ocp_last = None
         self.events: list[tuple[float, str]] = []
 
     @property
@@ -263,6 +269,28 @@ class _Base:
                     return False
             else:
                 self.t_uv = None
+        # Total over-current. A per-phase valley or peak clamp is not this: a clamp throttles
+        # pulses and keeps regulating, so a converter that can source a hundred amps into a
+        # short simply does, holding the output up, and no under-voltage ever appears either.
+        # The fault that stops it is a separate, slower one on the AVERAGE output current.
+        # Without it a dead short reports no protection operating at all, which is what a
+        # short-circuit check exists to catch.
+        if c.ocp_total is not None and self.state == "run":
+            el = 0.0 if self.t_ocp_last is None else m.t - self.t_ocp_last
+            self.t_ocp_last = m.t
+            tau = max(c.ocp_average_tau, 1e-9)
+            self.i_avg += (m.il_total - self.i_avg) * min(el / tau, 1.0)
+            if self.i_avg > c.ocp_total:
+                self.t_oc = m.t if self.t_oc is None else self.t_oc
+                if m.t - self.t_oc >= c.ocp_delay:
+                    self.events.append((m.t, "OCP hiccup" if c.hiccup_off is not None else "OCP latch"))
+                    self.state, self.t_state, self.t_oc, self.vref_now = "hiccup", m.t, None, 0.0
+                    if c.hiccup_off is None:
+                        self.c = copy.copy(c)
+                        self.c.hiccup_off = math.inf
+                    return False
+            else:
+                self.t_oc = None
         return True
 
     def _ls_allowed(self, il: float, k: int = 0) -> bool:
@@ -914,7 +942,21 @@ def loop_gain(base: Sim, freqs, amplitude, *, settle_cycles: int = 12, measure_c
 def margins(points: list[dict]) -> dict:
     """Crossover, phase margin and gain margin interpolated (log f) from
     loop_gain points. Phase is unwrapped upward from the lowest frequency, so
-    PM = 180 + phase at the 0 dB crossing; GM = -|T| where the phase reaches -180."""
+    PM = 180 + phase at the 0 dB crossing; GM = -|T| where the phase reaches -180.
+
+    Points whose ``snr_ok`` is false are DROPPED. Below the crossover the loop gain is
+    large, so the error signal the measurement reads is small, and where it falls under
+    the switching ripple the phase it returns is noise -- on one design it ran
+    -49, -172, +170, +178, -172 degrees over five neighbouring decade-spaced points.
+    Unwrapping that invents a -180 crossing and with it a gain margin of tens of
+    negative dB, from a loop whose phase above crossover rises monotonically away from
+    -180 and whose true gain margin is infinite. Fewer than three usable points leaves
+    nothing to interpolate, so everything is kept and the caller's own low-SNR warning
+    stands.
+    """
+    usable = [p for p in points if p.get("snr_ok", True)]
+    if len(usable) >= 3:
+        points = usable
     pts = sorted(points, key=lambda p: p["f"])
     lf = np.log([p["f"] for p in pts])
     mag = np.array([p["mag_db"] for p in pts])
@@ -932,4 +974,15 @@ def margins(points: list[dict]) -> dict:
             r = (ph[i] + 180) / (ph[i] - ph[i + 1])
             f180 = float(np.exp(lf[i] + r * (lf[i + 1] - lf[i])))
             gm = float(-(mag[i] + r * (mag[i + 1] - mag[i])))
-    return {"fc_hz": fc, "phase_margin_deg": pm, "gain_margin_db": gm, "f180_hz": f180}
+    # A loop whose phase never reaches -180 above its crossover has no finite gain margin:
+    # the gain can rise without the loop encircling the point, so the margin is unbounded,
+    # not unknown. Reporting "no crossing" as unknown means an unconditionally stable
+    # converter can never satisfy a gain-margin requirement. Say which it is, and over what
+    # band it was shown, so the caller can tell "unbounded here" from "we did not look".
+    gm_unbounded = None
+    if fc is not None and gm is None:
+        above = ph[np.exp(lf) > fc]
+        gm_unbounded = bool(len(above)) and bool(np.all(above > -180))
+    return {"fc_hz": fc, "phase_margin_deg": pm, "gain_margin_db": gm, "f180_hz": f180,
+            "gain_margin_unbounded": gm_unbounded,
+            "f_max_hz": float(np.exp(lf[-1])) if len(lf) else None}
