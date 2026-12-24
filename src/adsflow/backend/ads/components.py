@@ -28,7 +28,14 @@ COMPONENTS = {
     # one repeated parameter "SDD" whose value is a list of [port, weight, equation] triples
     # (the GUI shows them as I[1,0], I[2,0]); there is no parameter called "I[1,0]".
     "Switch": ("ads_datacmps", "SDD2P", {"equation": "SDD"}, CONFIRMED),
-    "Tran": ("ads_simulation", "Tran", {"stop": "StopTime", "step": "MaxTimeStep"}, CONFIRMED),
+    # Tran's enum parameters are INT-valued forms, and the string setter takes neither the form
+    # name ("IntegGear") nor a plain label ("Gear") -- only the integer, or for the booleans the
+    # word "yes". Confirmed on ADS 2026 by reading ModelParam.definition.formset: IntegForm holds
+    # [IntegTrapezoidal, IntegGear], in that order, so 0 is trapezoidal and 1 is Gear.
+    "Tran": ("ads_simulation", "Tran",
+             {"stop": "StopTime", "step": "MaxTimeStep", "min_step": "MinTimeStep",
+              "use_ic": "UseInitCond", "method": "IntegMethod", "max_order": "MaxGearOrder"},
+             CONFIRMED),
 }
 
 # value units ADS accepts in parameter strings (confirmed: "3.0 kOhm", "1.0 uF", "2 nH", "10 pF")

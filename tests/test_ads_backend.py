@@ -2,6 +2,7 @@
 disk, refusing cleanly when ADS is missing), plus integration tests that run only where
 HPEESOF_DIR points at an ADS installation."""
 import json
+import math
 
 import pytest
 
@@ -9,6 +10,7 @@ from adsflow.backend.ads import components, session
 from adsflow.backend.ads.session import AdsBackend, render
 from adsflow.backend.api import open_backend
 from adsflow.core import buck as bk
+from adsflow.core import circuit as ck_mod
 from adsflow.core.circuit import SimulationUnavailable
 
 
@@ -34,8 +36,13 @@ def test_the_buck_testbench_renders_to_ads_components():
     assert by["SHS"]["params"]["SDD"] == [["1", "0", "_v1*(1e-06 + min(max(_v2/5, 0), 1)/0.1)"],
                                           ["2", "0", "_v2/1e9"]]
     assert by["DBODY"]["model"] == "ads_rflib:Diode_Model" and by["DLS"]["params"] == {"Model": "DBODY"}
+    # UseInitCond and IntegMethod have to be emitted, not just carried in ck.Tran: without
+    # them ADS silently ignores every InitCond on a C or an L and solves its own DC point
+    # instead, and every entry in buck.SOLVER_LADDER renders to the same simulation.
+    # IntegMethod is an INT-valued form (0 trapezoidal, 1 Gear), not a label.
     assert tran == {"name": "Tran1", "model": "ads_simulation:Tran",
-                    "params": {"StopTime": "0.001 s", "MaxTimeStep": "6.25e-09 s"}}
+                    "params": {"StopTime": "0.001 s", "MaxTimeStep": "6.25e-09 s",
+                               "UseInitCond": "yes", "IntegMethod": "1"}}
     assert components.unverified() == []        # every row settled on ADS 2026 (build 630)
 
 
@@ -136,3 +143,44 @@ def test_parts_placed_on_top_of_each_other_are_refused(tmp_path):
                        "ads_rflib:R", x=0.0, y=0.0) for r in ("R1", "R2")]
     with pytest.raises(RuntimeError, match="overlap"):
         b.build_schematic(comps, [])
+
+
+@pytest.mark.ads
+@pytest.mark.slow
+def test_ads_honours_the_initial_conditions_it_is_given(tmp_path):
+    """An ignored initial condition is invisible, and it is not a small error.
+
+    ``ck.Tran`` has carried ``use_ic`` from the start, but the ADS backend used to emit only
+    the stop time and the step, so every ``InitCond`` written onto a C or an L was dropped and
+    ADS solved its own DC point instead. Nothing failed: the runs simply began from a dead
+    board -- output at zero volts, inductors at zero amps -- and then had to start up inside
+    the measurement run, so a bench that was short enough reported a converter that had never
+    reached its operating point. A capacitor discharging from a known voltage says in one
+    number whether the backend is listening.
+    """
+    from adsflow.core import circuit as ck
+    b = open_backend(_project(tmp_path))
+    c = ck.Circuit("rc")
+    c.add(ck.C("C1", "a", "0", 1e-6, ic_v=5.0), ck.R("R1", "a", "0", 1000.0))
+    c.tran = ck.Tran(1e-6, 2e-3, 1e-6, True, "gear", None, 1e-4)
+    v = b.transient(c, tmp_path, bench="ictest")["a"]
+    assert v[0] == pytest.approx(5.0, abs=1e-3)          # not ADS's own DC point, which is 0 V
+    assert v[-1] == pytest.approx(5.0 * math.exp(-2.0), rel=0.05)   # and it decays at RC
+
+
+def test_capacitor_banks_end_at_ground_through_their_esr():
+    """A bank must not reach ground through its ESL alone.
+
+    Series R, L and C are the same capacitor in any order, but they are not the same matrix.
+    With the ESL last, the bank's internal nodes reach ground only through an inductor, whose
+    companion conductance is dt/L, while the capacitor above them contributes C/dt; when the
+    step control refines dt at a switching edge those two span enough decades to exhaust
+    double precision. The symptom was not a failure but a solution: the bank and the whole
+    input node with it sat at tens of megavolts, at one fixed phase of every switching cycle,
+    while the inductor current and the switch node stayed entirely plausible.
+    """
+    els = {e.name: e for e in _tb()._banks("IN", "vin", [bk.CapBank(1e-4, 2, 2e-3)], 12.0)}
+    assert isinstance(els["RIN0"], ck_mod.R) and els["RIN0"].n2 == "0"
+    assert isinstance(els["LIN0"], ck_mod.L) and els["LIN0"].n2 == els["RIN0"].n1
+    assert isinstance(els["CIN0"], ck_mod.C) and els["CIN0"].n1 == "vin"
+    assert els["CIN0"].n2 == els["LIN0"].n1 and els["CIN0"].ic_v == 12.0

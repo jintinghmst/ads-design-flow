@@ -153,7 +153,7 @@ class FakeBackend:
         return board | {"fingerprint": self.board_fingerprint()}
 
     # ── simulation ──
-    def transient(self, circuit, out_dir: Path) -> dict:
+    def transient(self, circuit, out_dir: Path, bench: str = "") -> dict:
         from ..core.circuit import SimulationUnavailable
         circuit.check()
         raise SimulationUnavailable("the fake backend does not simulate: Keysight ADS Transient is needed")

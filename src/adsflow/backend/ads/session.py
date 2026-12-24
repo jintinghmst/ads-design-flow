@@ -200,11 +200,17 @@ class AdsBackend:
         return call_worker(self._req("read_board")) | rec | {"fingerprint": self.board_fingerprint()}
 
     # ── simulation ──
-    def transient(self, circuit: ck.Circuit, out_dir: Path) -> dict:
+    def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "") -> dict:
+        """``bench`` names a separate testbench cell and results folder. A side experiment --
+        the switch model on its own, a convergence sweep -- belongs in its own cell: it does
+        not then overwrite the converter's testbench, and it does not queue behind the lock
+        ADS holds while someone has that sheet open."""
         circuit.check()
         placed, tran = render(circuit)
-        res = call_worker(self._req("transient", cell=f"{self.cell}_adsflow_tb", placed=placed, tran=tran,
-                                    out_dir=str(Path(out_dir) / "ads_transient")))
+        cell = f"{self.cell}_adsflow_{bench}" if bench else f"{self.cell}_adsflow_tb"
+        sub = f"ads_{bench}" if bench else "ads_transient"
+        res = call_worker(self._req("transient", cell=cell, placed=placed, tran=tran,
+                                    out_dir=str(Path(out_dir) / sub)))
         import numpy as np
         data = dict(np.load(res["npz"]))
         # ADS names a node column after its wire label ("VOUT"), a device column after the device
@@ -258,6 +264,14 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
             raise ValueError(f"no ADS rendering for {type(e).__name__}")
     lib, cell, names, _ = COMPONENTS["Tran"]
     t = c.tran
-    tran = {"name": "Tran1", "model": f"{lib}:{cell}",
-            "params": {names["stop"]: _fmt(t.stop, "s"), names["step"]: _fmt(t.max_step or t.step, "s")}}
+    params = {names["stop"]: _fmt(t.stop, "s"), names["step"]: _fmt(t.max_step or t.step, "s")}
+    # Until these were emitted, ADS was handed only the stop time and the step: every initial
+    # condition on a C or an L was written onto the component and then ignored, so each run
+    # started from ADS's own DC point (output at 0 V, inductors at 0 A) instead of the state
+    # asked for, and every entry in buck.SOLVER_LADDER produced an identical simulation.
+    params[names["use_ic"]] = "yes" if t.use_ic else "no"
+    params[names["method"]] = "1" if t.method == "gear" else "0"
+    if t.method == "gear" and t.max_order:
+        params[names["max_order"]] = str(int(t.max_order))
+    tran = {"name": "Tran1", "model": f"{lib}:{cell}", "params": params}
     return placed, tran

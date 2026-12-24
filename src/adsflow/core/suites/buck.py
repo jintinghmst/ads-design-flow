@@ -345,10 +345,11 @@ class Context:
             return None
         return extract(self)
 
-    def simulate(self, circuit):
-        """A transient run in the backend's simulator; INCOMPLETE where it cannot run here."""
+    def simulate(self, circuit, bench: str = ""):
+        """A transient run in the backend's simulator; INCOMPLETE where it cannot run here.
+        ``bench`` puts a side experiment in its own testbench cell and results folder."""
         try:
-            return self.backend.transient(circuit, self.F.results)
+            return self.backend.transient(circuit, self.F.results, bench=bench)
         except ck.SimulationUnavailable as e:
             raise Missing([f"a transient simulation ({e})"])
 

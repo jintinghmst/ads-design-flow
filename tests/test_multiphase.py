@@ -8,6 +8,8 @@ import math
 
 import pytest
 
+from adsflow.core import buck as bk
+from adsflow.core import circuit as ck
 from adsflow.core import converter as cv
 from adsflow.core import losses
 from adsflow.core.report import Param
@@ -215,3 +217,37 @@ def test_cot_dc_loop_does_not_wind_up_through_a_fault():
     assert v_clamped < 1.25 * VOUT                  # and the clamp has to contain it
     assert abs(i_clamped) < abs(i_unbounded)
     assert abs(i_clamped) < 41.0                    # XAL7030-301ME Isat, either polarity
+
+
+def test_the_two_switches_of_a_leg_never_conduct_together():
+    """Dead time has to separate conduction, not the starts of the gate edges.
+
+    A switch whose gate is ramping is still carrying current. Timing the low side from the
+    end of the high side's flat top therefore let the two overlap for the whole of the high
+    side's fall -- both devices part-on across the full rail. It cost a peak of 929 A and
+    about 20 W a phase, and it was invisible from the waveforms that get looked at: the
+    switch node was clean, the inductor ripple was within a few percent of the closed form,
+    and the only symptom was a stage that appeared to lose five times its datasheet loss.
+    """
+    tb = bk.BuckTestbench(12, 1.8, 20, 600e3, 150e-9, 1e-4,
+                          [bk.CapBank(1e-4, 1, 1e-3)], [bk.CapBank(2.2e-4, 1, 2e-3)],
+                          2.57e-3, 0.88e-3, phases=2, edge_s=10e-9, dead_time_s=15e-9)
+    period = 1 / tb.fsw
+    pulses = {e.name: e for e in tb.circuit(bk.duty(12, 1.8)).elements
+              if isinstance(e, ck.VPulse)}
+    for k in range(tb.n_phases):
+        q = tb.suffix(k)
+        hs, ls = pulses[f"VGH{q}"], pulses[f"VGL{q}"]
+        # a switch conducts from the moment its gate leaves zero to the moment it returns
+        def window(v):
+            start = v.delay
+            return start, start + v.rise + v.width + v.fall
+        for a in window(hs):
+            for shift in (-period, 0.0, period):
+                lo, hi = window(ls)
+                assert not (lo + shift < a < hi + shift), (
+                    f"phase {k + 1}: high side conducts at {a * 1e9:.1f} ns, inside the low "
+                    f"side's {(lo + shift) * 1e9:.1f}-{(hi + shift) * 1e9:.1f} ns")
+        # and the gap between them is the dead time that was asked for
+        gap = window(ls)[0] - window(hs)[1]
+        assert gap == pytest.approx(tb.dead_time_s, rel=1e-9)

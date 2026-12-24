@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -926,12 +927,14 @@ def read_board(req: dict) -> dict:
     return {"placements": placements, "vias": vias, "shapes": shapes}
 
 
-_TB_NOTE = ("adsflow switched power-stage testbench - OPEN LOOP. "
-            "The gates (VGH*/VGL*) are fixed-duty pulse sources, interleaved by T/phases; "
-            "the duty is solved outside ADS. Switches are SDD2P gate-controlled conductances "
-            "(I = Vds * gate/Rds_on), with Coss as CSW* and the body diode as DLS*. "
-            "There is NO controller in this sheet: regulation, load transient, loop gain, "
-            "start-up and faults are run by adsflow's own converter model, not by ADS.")
+_TB_NOTE = [
+    "adsflow switched power-stage testbench - OPEN LOOP.",
+    "Gates VGH*/VGL* are fixed-duty pulse sources, interleaved by T/phases; the duty is solved outside ADS.",
+    "Switches SHS*/SLS* are SDD2P gate-controlled conductances (I = Vds * gate/Rds_on);",
+    "Coss is CSW*; body diodes are DLS* (low side) and DHS* (high side).",
+    "There is NO controller on this sheet: regulation, load transient, loop gain, start-up and",
+    "faults are run by adsflow's own converter model, not by ADS.",
+]
 
 # ── testbench sheet layout ────────────────────────────────────────────────────
 # The testbench used to be placed on a blind 10-wide grid in list order: column
@@ -944,10 +947,10 @@ _TB_NOTE = ("adsflow switched power-stage testbench - OPEN LOOP. "
 TB_COLUMNS = [
     (r"^(VIN|RSRC|LSRC)$",            "1. source"),
     (r"^(CIN|RIN|LIN)\d*[ab]?$",      "2. input bank"),
-    (r"^(RHOT|CVIC)$",                "3. to the IC pin"),
+    (r"^(LHOT|RHOT|CVIC)$",           "3. to the IC pin"),
     (r"^(VDRV|DBOOT|CBOOT|RBLEED)",   "4. gate supply / bootstrap"),
     (r"^(VGH|VGL)",                   "5. gate drive"),
-    (r"^(SHS|SLS|DLS|CSW)",           "6. switches"),
+    (r"^(SHS|SLS|DHS|DLS|CSW)",       "6. switches"),
     (r"^(RSWP|LSWP|VSWP)",            "7. switch-node path"),
     (r"^(L\d+|RDCR)",                 "8. inductor"),
     (r"^(COUT|ROUT|LOUT)\d*[ab]?$",   "9. output bank"),
@@ -955,20 +958,40 @@ TB_COLUMNS = [
     (r"^(RLOAD|ILOAD)",               "11. load"),
     (r"^(RGNDP|LGNDP|VGNDP)$",        "12. ground return"),
 ]
-TB_COL_W = 7.0          # mm between columns: wide enough for a symbol plus its labels
+TB_SUB_W = 3.6          # mm between sub-columns inside one functional block
+TB_GAP   = 3.0          # extra mm between functional blocks
 TB_ROW_H = 4.0
+TB_MAX_ROWS = 14        # a bank taller than this wraps into another sub-column
+TB_FONT_H   = 1.1       # mm: heading and note text height
 
 
-def _tb_slot(name: str, used: dict) -> tuple:
-    """(x, y) for one testbench component, and the column title it was filed under."""
-    for col, (pattern, title) in enumerate(TB_COLUMNS):
-        if re.match(pattern, name):
-            break
-    else:
-        col, title = len(TB_COLUMNS), "13. other"     # never silently drop one
-    row = used.get(col, 0)
-    used[col] = row + 1
-    return col * TB_COL_W, -row * TB_ROW_H, title
+def _tb_plan(names: list) -> tuple:
+    """Lay the testbench out in two passes.
+
+    Pass one files every component under a functional column; pass two gives each column
+    only the width it needs. A capacitor bank is dozens of parts (each modelled C + ESR +
+    ESL), and in one tall strip it is 300 mm of sheet nobody reads, so a column taller than
+    ``TB_MAX_ROWS`` wraps into further sub-columns and the bank becomes a block.
+
+    Returns ({name: (x, y)}, [(title, x)]).
+    """
+    groups = {}
+    for n in names:
+        for col, (pattern, title) in enumerate(TB_COLUMNS):
+            if re.match(pattern, n):
+                break
+        else:
+            col, title = len(TB_COLUMNS), "13. other"     # never silently dropped
+        groups.setdefault((col, title), []).append(n)
+    pos, headings, x = {}, [], 0.0
+    for (col, title) in sorted(groups):
+        members = groups[(col, title)]
+        headings.append((title, x))
+        for i, n in enumerate(members):
+            pos[n] = (x + (i // TB_MAX_ROWS) * TB_SUB_W, -(i % TB_MAX_ROWS) * TB_ROW_H)
+        subs = (len(members) + TB_MAX_ROWS - 1) // TB_MAX_ROWS
+        x += subs * TB_SUB_W + TB_GAP
+    return pos, headings
 
 
 def transient(req: dict) -> dict:
@@ -982,30 +1005,47 @@ def transient(req: dict) -> dict:
     design = _design(req, "schematic", REPLACE, create=True)
     with de.db.Transaction(design) as tr:
         design.clear_design()
-        used, titles = {}, {}
+        pos, headings = _tb_plan([e["name"] for e in req["placed"]])
+        placed_insts = {}
         for e in req["placed"]:
             lib, cell = e["model"].split(":", 1)
-            x, y, title = _tb_slot(e["name"], used)
-            titles.setdefault(title, x)
+            x, y = pos[e["name"]]
             inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (x, y),
                                        name=e["name"], angle=0)
             for p, v in e["params"].items():
                 _set_param(inst, p, v)
-            _connect(design, inst, e["pins"])
+            placed_insts[e["name"]] = inst
+        # The testbench used to label every pin and draw nothing between the parts, so the
+        # sheet showed 167 isolated components and the reader had to join them by reading
+        # labels. Draw it the way the design schematic is drawn instead: grounds on symbols,
+        # rails as labelled stubs, and real wires for the local nets that are the circuit.
+        comps_for_nets = [{"ref": e["name"], "pins": e["pins"]} for e in req["placed"]]
+        drawn = _draw_nets(design, comps_for_nets, placed_insts)
         t = req["tran"]
         lib, cell = t["model"].split(":", 1)
-        tr_inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (0.0, 12.0), name=t["name"], angle=0)
+        tr_inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (-14.0, 0.0), name=t["name"], angle=0)
         for p, v in t["params"].items():
             _set_param(tr_inst, p, v)
         # A heading per functional column, and one note saying what this sheet IS. Without
         # it a reader cannot tell that the gates are open-loop pulse sources and that no
         # controller is present -- the whole closed loop lives outside ADS.
-        try:
-            for title, x in titles.items():
-                db_uu.Text.create(design, title, (x, 5.0))
-            db_uu.Text.create(design, _TB_NOTE, (0.0, 9.0))
-        except Exception:
-            pass                                   # annotation is a convenience, never a failure
+        layer = db_uu.LayerId(ADS_DEVICE_LAYER)
+        # A heading is far wider than the column it names, so fixed positions overlapped each
+        # other and the note above them. Measure each one and drop it to the first row where
+        # it does not touch the previous heading.
+        rows: list = []
+        for title, x in headings:
+            w = design.calculate_text_width(title, TB_FONT_H, SYMBOL_FONT)
+            r = next((i for i, end in enumerate(rows) if x > end), len(rows))
+            while len(rows) <= r:
+                rows.append(-1e9)
+            rows[r] = x + w + 1.5
+            design.add_text(layer, title, (x, 3.0 + r * (TB_FONT_H + 0.8)), SYMBOL_FONT,
+                            TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
+        note_y = 3.0 + len(rows) * (TB_FONT_H + 0.8) + 3.0      # clear of the headings
+        for i, line in enumerate(_TB_NOTE):
+            design.add_text(layer, line, (0.0, note_y + (len(_TB_NOTE) - 1 - i) * (TB_FONT_H + 0.6)),
+                            SYMBOL_FONT, TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
         tr.commit()
     design.save_design()
     out = Path(req["out_dir"])
