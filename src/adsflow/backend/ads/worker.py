@@ -926,6 +926,51 @@ def read_board(req: dict) -> dict:
     return {"placements": placements, "vias": vias, "shapes": shapes}
 
 
+_TB_NOTE = ("adsflow switched power-stage testbench - OPEN LOOP. "
+            "The gates (VGH*/VGL*) are fixed-duty pulse sources, interleaved by T/phases; "
+            "the duty is solved outside ADS. Switches are SDD2P gate-controlled conductances "
+            "(I = Vds * gate/Rds_on), with Coss as CSW* and the body diode as DLS*. "
+            "There is NO controller in this sheet: regulation, load transient, loop gain, "
+            "start-up and faults are run by adsflow's own converter model, not by ADS.")
+
+# ── testbench sheet layout ────────────────────────────────────────────────────
+# The testbench used to be placed on a blind 10-wide grid in list order: column
+# k % 10, row k // 10. Connectivity is by net label, so the sheet was readable only
+# by reading every label -- the input, the switches and the load could be anywhere,
+# and a reviewer could not see the converter in it at all. Place by FUNCTION instead,
+# left to right along the signal path, so the sheet reads the way the power flows.
+
+# (column, title). A component lands in the first column whose pattern its name matches.
+TB_COLUMNS = [
+    (r"^(VIN|RSRC|LSRC)$",            "1. source"),
+    (r"^(CIN|RIN|LIN)\d*[ab]?$",      "2. input bank"),
+    (r"^(RHOT|CVIC)$",                "3. to the IC pin"),
+    (r"^(VDRV|DBOOT|CBOOT|RBLEED)",   "4. gate supply / bootstrap"),
+    (r"^(VGH|VGL)",                   "5. gate drive"),
+    (r"^(SHS|SLS|DLS|CSW)",           "6. switches"),
+    (r"^(RSWP|LSWP|VSWP)",            "7. switch-node path"),
+    (r"^(L\d+|RDCR)",                 "8. inductor"),
+    (r"^(COUT|ROUT|LOUT)\d*[ab]?$",   "9. output bank"),
+    (r"^(ROUTP|LOUTP|VOUTP)$",        "10. output path"),
+    (r"^(RLOAD|ILOAD)",               "11. load"),
+    (r"^(RGNDP|LGNDP|VGNDP)$",        "12. ground return"),
+]
+TB_COL_W = 7.0          # mm between columns: wide enough for a symbol plus its labels
+TB_ROW_H = 4.0
+
+
+def _tb_slot(name: str, used: dict) -> tuple:
+    """(x, y) for one testbench component, and the column title it was filed under."""
+    for col, (pattern, title) in enumerate(TB_COLUMNS):
+        if re.match(pattern, name):
+            break
+    else:
+        col, title = len(TB_COLUMNS), "13. other"     # never silently drop one
+    row = used.get(col, 0)
+    used[col] = row + 1
+    return col * TB_COL_W, -row * TB_ROW_H, title
+
+
 def transient(req: dict) -> dict:
     """req: workspace, library, cell (the testbench cell), placed [{kind, name, model, pins, params}],
     tran {name, params}, out_dir. Builds the testbench schematic, generates its netlist, runs the
@@ -937,18 +982,30 @@ def transient(req: dict) -> dict:
     design = _design(req, "schematic", REPLACE, create=True)
     with de.db.Transaction(design) as tr:
         design.clear_design()
-        for k, e in enumerate(req["placed"]):
+        used, titles = {}, {}
+        for e in req["placed"]:
             lib, cell = e["model"].split(":", 1)
-            inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), ((k % 10) * 4.0, -(k // 10) * 4.0),
+            x, y, title = _tb_slot(e["name"], used)
+            titles.setdefault(title, x)
+            inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (x, y),
                                        name=e["name"], angle=0)
             for p, v in e["params"].items():
                 _set_param(inst, p, v)
             _connect(design, inst, e["pins"])
         t = req["tran"]
         lib, cell = t["model"].split(":", 1)
-        tr_inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (0.0, 8.0), name=t["name"], angle=0)
+        tr_inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (0.0, 12.0), name=t["name"], angle=0)
         for p, v in t["params"].items():
             _set_param(tr_inst, p, v)
+        # A heading per functional column, and one note saying what this sheet IS. Without
+        # it a reader cannot tell that the gates are open-loop pulse sources and that no
+        # controller is present -- the whole closed loop lives outside ADS.
+        try:
+            for title, x in titles.items():
+                db_uu.Text.create(design, title, (x, 5.0))
+            db_uu.Text.create(design, _TB_NOTE, (0.0, 9.0))
+        except Exception:
+            pass                                   # annotation is a convenience, never a failure
         tr.commit()
     design.save_design()
     out = Path(req["out_dir"])

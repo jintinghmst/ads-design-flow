@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .backend.api import (CONFIG, Component, Pin, Placement, Pour, StackLayer, Stackup,
-                          Trace, ViaPlacement, open_backend)
+                          Trace, ViaPlacement, config, open_backend)
 from .core import design, partdata
 
 DOCS = ["pdf"]
@@ -263,6 +263,33 @@ def route_board(project_dir: str, traces: list | None = None, vias: list | None 
                         [Pour(**p) for p in (pours or [])]) | {"next": design.status(project_dir)["next"]}
 
 
+# ── manufacturing outputs (stage 6) ──
+
+def export_bom(project_dir: str, output: str = "", group: bool = True,
+               fields: list | None = None) -> dict:
+    """Write the bill of materials from the schematic as CSV, one line per distinct part
+    (same MPN, value and footprint), with every designator enumerated. ``output`` defaults
+    to ``iteration<N>/reports/bom.csv``. Allowed from stage 2, once a schematic exists.
+
+    Read ``without_mpn`` and ``placeholder_mpn`` before using the file: a line with no part
+    number cannot be ordered, and a placeholder (TBD..., DNP...) is worse because it looks
+    orderable. ``every_line_has_a_part_number`` says only that -- not that the parts are
+    correct, available, or accepted by any assembler."""
+    from .core import manufacture
+    from .core.project import Folders
+    design.require_stage(project_dir, 2)
+    backend = open_backend(project_dir)
+    if not backend.has_schematic():
+        raise ValueError(f"no schematic in {project_dir}: build it first (build_schematic)")
+    root = Path(project_dir)
+    out = Path(output) if output else Folders.latest(root).make().reports / "bom.csv"
+    cfg = config(root)
+    name = ":".join(x for x in (cfg.get("library"), cfg.get("cell")) if x)
+    return manufacture.write_bom(backend.components(), out,
+                                 fields=tuple(fields) if fields else manufacture.DEFAULT_FIELDS,
+                                 group=group, design_name=name)
+
+
 def read_board(project_dir: str) -> dict:
     """The board as the backend reads it: stackup, outline, placed footprints and copper."""
     return open_backend(project_dir).read_board()
@@ -270,4 +297,5 @@ def read_board(project_dir: str) -> dict:
 
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
          design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
-         start_layout, start_board, place_parts, route_board, read_board, pin_positions]
+         start_layout, start_board, place_parts, route_board, read_board, pin_positions,
+         export_bom]
