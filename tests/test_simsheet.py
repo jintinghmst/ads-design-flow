@@ -77,3 +77,51 @@ def test_the_display_covers_every_signal_the_requirement_names():
 def test_the_sheet_says_it_is_not_the_vendor_model():
     assert "not MP2888A" in ss.LABEL
     assert ss.LABEL in ss.build(ss.SheetDesign(), 1e-3).circuit.title
+
+
+def test_a_result_that_fails_a_gate_is_not_a_measurement():
+    """Steady state, time step and a sane switch node come BEFORE any number is reported.
+
+    This project has already published a 63 V pin stress and an 89 V one that were both
+    artefacts of an unresolved ring, and a 45 A ripple that was really drift. Each of them
+    was a perfectly confident number. The gates exist so a result carries its own verdict
+    on whether it means anything, rather than a reader having to know the history.
+    """
+    from adsflow.core import simcases as sc
+    good = sc.Result(case="x", drift=0.004, step_change=0.003, sw_min=-1.5, sw_max=13.0)
+    good.settled, good.sw_sane = True, True
+    assert good.trustworthy
+    for bad in (sc.Result(case="x", failures=["not in steady state"]),
+                sc.Result(case="x", error="SimulationUnavailable")):
+        assert not bad.trustworthy
+
+
+def test_the_five_tests_the_requirement_names_are_all_present():
+    from adsflow.core import simcases as sc
+    names = " | ".join(c.name for c in sc.standard_cases())
+    for want in ("9.6", "12 V", "14.4", "Start-up", "2-38 A", "Repeated", "short"):
+        assert want in names, want
+    # the repeated step really is near the crossover, not just called that
+    fast = next(c for c in sc.standard_cases(crossover_hz=57e3) if "Repeated" in c.name)
+    assert fast.load.period_s == pytest.approx(1 / 57e3)
+    # and the load step is the one the requirement specifies
+    step = next(c for c in sc.standard_cases() if "2-38" in c.name)
+    assert (step.load.i_low, step.load.i_high) == (2.0, 38.0)
+    assert step.load.slew_a_per_s == 2e6
+
+
+def test_readability_is_checked_geometrically_not_asserted():
+    """"Parts isolated, text stacked" is a geometric claim, so it is checked as one."""
+    ok = ss.readability({"parts": {"A": [0, 0, 1, 1], "B": [10, 0, 11, 1]},
+                         "rects": [[-1, -2, 3, 2], [9, -2, 13, 2]],
+                         "texts": [{"text": "Input", "bbox": [-1, 2, 2, 3]},
+                                   {"text": "Phase 1", "bbox": [9, 2, 12, 3]}]}, {})
+    assert ok["readable"]
+    bad = ss.readability({"parts": {"A": [20, 0, 21, 1]},
+                          "rects": [[-1, -2, 3, 2], [2, -2, 6, 2]],
+                          "texts": [{"text": "x", "bbox": [0, 0, 2, 1]},
+                                    {"text": "y", "bbox": [1, 0, 3, 1]}]}, {})
+    assert not bad["readable"]
+    assert bad["parts_outside_any_frame"] == ["A"]      # a part adrift between frames
+    assert bad["frames_that_overlap"]                    # frames running into each other
+    assert bad["labels_on_top_of_each_other"]            # the stacked-text complaint

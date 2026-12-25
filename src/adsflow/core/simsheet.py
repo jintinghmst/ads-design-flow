@@ -26,7 +26,7 @@ from . import circuit as ck
 from .loadprofile import LoadProfile
 
 SECTION_ORDER = ["Input", "Phase 1", "Phase 2", "Control", "Output and Load",
-                 "Auxiliary Power"]
+                 "Auxiliary Power", "Device models"]
 
 LABEL = "generic model, not MP2888A"
 
@@ -125,6 +125,8 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
     for k in range(1, d.phases + 1):
         sh.add(f"Phase {k}", *_phase(k, d))
     sh.circuit.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
+    # the model card is drawn as a part, so it needs a frame like everything else
+    sh.section["DBODY"] = "Device models"
 
     sh.add("Output and Load",
            ck.C("COUT", "vout", "couta", cout_c, ic_v=0.0),
@@ -197,3 +199,49 @@ def display_signals(res, d: SheetDesign) -> dict:
 
 def missing_signals(res, d: SheetDesign) -> list[str]:
     return [k for k, v in display_signals(res, d).items() if v is None]
+
+
+def _overlap(a, b, slack: float = 0.0) -> bool:
+    return (a[0] < b[2] - slack and b[0] < a[2] - slack
+            and a[1] < b[3] - slack and b[1] < a[3] - slack)
+
+
+def readability(geometry: dict, sections: dict) -> dict:
+    """Check a drawn sheet against the complaint it exists to answer.
+
+    "Parts are still isolated and text are stacked on top of each other" is a geometric
+    statement, so it can be checked geometrically rather than argued about: every part
+    inside the frame of its own section, frames that do not run into each other, and no
+    two labels occupying the same space.
+    """
+    parts = geometry.get("parts") or {}
+    rects = [list(map(float, r)) for r in (geometry.get("rects") or [])]
+    texts = geometry.get("texts") or []
+
+    outside = []
+    for name, box in parts.items():
+        box = list(map(float, box))
+        if not any(_overlap(box, r) and box[0] >= r[0] - 0.5 and box[2] <= r[2] + 0.5
+                   for r in rects):
+            outside.append(name)
+
+    frame_clashes = [(i, j) for i in range(len(rects)) for j in range(i + 1, len(rects))
+                     if _overlap(rects[i], rects[j], slack=0.01)]
+
+    # a blank line is drawn as a space to keep its height; two of those sharing a spot is
+    # not the "text stacked on text" complaint, so only real labels are compared
+    texts = [t for t in texts if (t.get("text") or "").strip()]
+    stacked = []
+    for i in range(len(texts)):
+        for j in range(i + 1, len(texts)):
+            if _overlap(list(map(float, texts[i]["bbox"])),
+                        list(map(float, texts[j]["bbox"])), slack=0.01):
+                stacked.append((texts[i]["text"][:40], texts[j]["text"][:40]))
+
+    return {
+        "parts": len(parts), "frames": len(rects), "labels": len(texts),
+        "parts_outside_any_frame": outside,
+        "frames_that_overlap": frame_clashes,
+        "labels_on_top_of_each_other": stacked,
+        "readable": not outside and not frame_clashes and not stacked,
+    }

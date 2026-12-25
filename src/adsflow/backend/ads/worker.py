@@ -969,7 +969,7 @@ SEC_PAD = 2.2           # mm of clear space between a frame and the parts inside
 SEC_GAP = 6.0           # mm between one frame and the next
 
 
-def _section_plan(names: list, sections: dict, order: list) -> tuple:
+def _section_plan(names: list, sections: dict, order: list, measure=None) -> tuple:
     """Lay the sheet out one FRAME per section, left to right in ``order``.
 
     Section membership is decided by whoever built the circuit and arrives with the
@@ -991,6 +991,13 @@ def _section_plan(names: list, sections: dict, order: list) -> tuple:
         for i, n in enumerate(members):
             pos[n] = (x + (i // TB_MAX_ROWS) * TB_SUB_W, -(i % TB_MAX_ROWS) * TB_ROW_H)
         width = (cols - 1) * TB_SUB_W
+        # A frame narrower than its own title puts that title across its neighbour's, which
+        # is the "text stacked on top of each other" this layout exists to stop. A section
+        # of four parts is one column wide and "Auxiliary Power" is far wider than that, so
+        # the frame is widened to hold its label rather than the label left to overflow.
+        if measure is not None:
+            need = measure(title) + 2 * SEC_PAD
+            width = max(width, need - 2 * SEC_PAD)
         frames.append((title, x - SEC_PAD, -(rows - 1) * TB_ROW_H - SEC_PAD,
                        x + width + SEC_PAD, SEC_PAD))
         x += width + TB_SUB_W + SEC_GAP
@@ -1041,7 +1048,9 @@ def transient(req: dict) -> dict:
         sections = req.get("sections") or {}
         frames = []
         if sections:
-            pos, frames = _section_plan(names, sections, req.get("section_order") or [])
+            pos, frames = _section_plan(
+                names, sections, req.get("section_order") or [],
+                measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT))
             headings = []
         else:
             pos, headings = _tb_plan(names)
@@ -1133,7 +1142,33 @@ def doctor(req: dict) -> dict:
     return out
 
 
-OPS = {"build_schematic": build_schematic, "read_schematic": read_schematic, "set_fields": set_fields,
+def read_sheet(req: dict) -> dict:
+    """Geometry of a drawn sheet: where each part sits, and every frame and label on it.
+
+    Drawing a schematic and believing it is readable are different things. This reads the
+    sheet back so the claim can be checked instead of asserted: whether each part really
+    lies inside the frame of the section it belongs to, whether the frames overlap each
+    other, and whether any two pieces of text are on top of one another -- which is the
+    exact complaint this layout exists to answer.
+    """
+    de, db_uu = _de()
+    design = _design(req, "schematic", READ)
+    # BoxF is x1/y1/x2/y2, not left/bottom/right/top
+    box = lambda b: [float(b.x1), float(b.y1), float(b.x2), float(b.y2)]
+    parts = {inst.name: box(inst.bbox) for inst in design.instances
+             if inst.cell_name not in SIM_CELLS}
+    rects, texts = [], []
+    for shape in design.shapes:
+        kind = type(shape).__name__
+        if kind == "Text":
+            texts.append({"text": shape.text_string, "bbox": box(shape.bbox)})
+        elif kind == "Rect":
+            rects.append(box(shape.bbox))
+    return {"parts": parts, "rects": rects, "texts": texts,
+            "wires": sum(1 for _ in design.shapes)}
+
+
+OPS = {"build_schematic": build_schematic, "read_sheet": read_sheet, "read_schematic": read_schematic, "set_fields": set_fields,
        "pin_positions": pin_positions,
        "start_board": start_board, "place": place, "add_copper": add_copper, "read_board": read_board,
        "transient": transient, "doctor": doctor}

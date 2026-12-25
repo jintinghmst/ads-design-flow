@@ -199,6 +199,11 @@ class AdsBackend:
             return {"board": None} | rec
         return call_worker(self._req("read_board")) | rec | {"fingerprint": self.board_fingerprint()}
 
+    def read_sheet(self, bench: str = "") -> dict:
+        """Geometry of a drawn testbench sheet, for checking it is actually readable."""
+        cell = f"{self.cell}_adsflow_{bench}" if bench else f"{self.cell}_adsflow_tb"
+        return call_worker(self._req("read_sheet", cell=cell))
+
     # ── simulation ──
     def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "",
                   sections: dict | None = None, section_order: list | None = None,
