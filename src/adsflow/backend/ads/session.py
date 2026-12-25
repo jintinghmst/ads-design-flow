@@ -200,7 +200,9 @@ class AdsBackend:
         return call_worker(self._req("read_board")) | rec | {"fingerprint": self.board_fingerprint()}
 
     # ── simulation ──
-    def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "") -> dict:
+    def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "",
+                  sections: dict | None = None, section_order: list | None = None,
+                  note: list | None = None) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
@@ -210,7 +212,8 @@ class AdsBackend:
         cell = f"{self.cell}_adsflow_{bench}" if bench else f"{self.cell}_adsflow_tb"
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, placed=placed, tran=tran,
-                                    out_dir=str(Path(out_dir) / sub)))
+                                    sections=sections or {}, section_order=section_order or [],
+                                    note=note or [], out_dir=str(Path(out_dir) / sub)))
         import numpy as np
         data = dict(np.load(res["npz"]))
         # ADS names a node column after its wire label ("VOUT"), a device column after the device
@@ -262,6 +265,9 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
                 {"gain_ac": e.gain_ac, "gain_dc": e.gain_dc, "r_ref": e.r_ref})
         elif isinstance(e, ck.Delay):
             put("Delay", e.name, {"1": e.n_in, "2": e.n_out}, {"delay": e.delay, "z_ref": e.z_ref})
+        elif isinstance(e, ck.IPWL):
+            pts = ", ".join(f"{t:.9g} s, {i:.9g} A" for t, i in e.points)
+            put("IPWL", e.name, two, {"expr": f"pwl(time, {pts})"})
         elif isinstance(e, ck.Limiter):
             put("Limiter", e.name, {"1": e.n_in, "2": e.n_out},
                 {"gain": e.gain, "v_max": e.v_max, "v_min": e.v_min, "r_out": e.r_out})

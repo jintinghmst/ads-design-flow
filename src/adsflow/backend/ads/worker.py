@@ -965,6 +965,38 @@ TB_MAX_ROWS = 14        # a bank taller than this wraps into another sub-column
 TB_FONT_H   = 1.1       # mm: heading and note text height
 
 
+SEC_PAD = 2.2           # mm of clear space between a frame and the parts inside it
+SEC_GAP = 6.0           # mm between one frame and the next
+
+
+def _section_plan(names: list, sections: dict, order: list) -> tuple:
+    """Lay the sheet out one FRAME per section, left to right in ``order``.
+
+    Section membership is decided by whoever built the circuit and arrives with the
+    request; nothing here guesses it from a name. A section the order does not mention
+    still gets a frame, at the end, so a part cannot vanish because the caller forgot it.
+
+    Returns ({name: (x, y)}, [(title, x0, y0, x1, y1)]).
+    """
+    groups: dict = {}
+    for n in names:
+        groups.setdefault(sections.get(n, "Unassigned"), []).append(n)
+    titles = [t for t in order if t in groups]
+    titles += [t for t in sorted(groups) if t not in titles]
+    pos, frames, x = {}, [], 0.0
+    for title in titles:
+        members = groups[title]
+        cols = (len(members) + TB_MAX_ROWS - 1) // TB_MAX_ROWS
+        rows = min(len(members), TB_MAX_ROWS)
+        for i, n in enumerate(members):
+            pos[n] = (x + (i // TB_MAX_ROWS) * TB_SUB_W, -(i % TB_MAX_ROWS) * TB_ROW_H)
+        width = (cols - 1) * TB_SUB_W
+        frames.append((title, x - SEC_PAD, -(rows - 1) * TB_ROW_H - SEC_PAD,
+                       x + width + SEC_PAD, SEC_PAD))
+        x += width + TB_SUB_W + SEC_GAP
+    return pos, frames
+
+
 def _tb_plan(names: list) -> tuple:
     """Lay the testbench out in two passes.
 
@@ -1005,7 +1037,14 @@ def transient(req: dict) -> dict:
     design = _design(req, "schematic", REPLACE, create=True)
     with de.db.Transaction(design) as tr:
         design.clear_design()
-        pos, headings = _tb_plan([e["name"] for e in req["placed"]])
+        names = [e["name"] for e in req["placed"]]
+        sections = req.get("sections") or {}
+        frames = []
+        if sections:
+            pos, frames = _section_plan(names, sections, req.get("section_order") or [])
+            headings = []
+        else:
+            pos, headings = _tb_plan(names)
         placed_insts = {}
         for e in req["placed"]:
             lib, cell = e["model"].split(":", 1)
@@ -1033,6 +1072,10 @@ def transient(req: dict) -> dict:
         # A heading is far wider than the column it names, so fixed positions overlapped each
         # other and the note above them. Measure each one and drop it to the first row where
         # it does not touch the previous heading.
+        for title, x0, y0, x1, y1 in frames:
+            design.add_rectangle(layer, (x0, y0), (x1, y1))
+            design.add_text(layer, title, (x0, y1 + 0.6), SYMBOL_FONT, TB_FONT_H * 1.4,
+                            db_uu.TextAlignment.LOWER_LEFT)
         rows: list = []
         for title, x in headings:
             w = design.calculate_text_width(title, TB_FONT_H, SYMBOL_FONT)
@@ -1043,8 +1086,14 @@ def transient(req: dict) -> dict:
             design.add_text(layer, title, (x, 3.0 + r * (TB_FONT_H + 0.8)), SYMBOL_FONT,
                             TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
         note_y = 3.0 + len(rows) * (TB_FONT_H + 0.8) + 3.0      # clear of the headings
-        for i, line in enumerate(_TB_NOTE):
-            design.add_text(layer, line, (0.0, note_y + (len(_TB_NOTE) - 1 - i) * (TB_FONT_H + 0.6)),
+        if frames:
+            note_y = max(note_y, SEC_PAD + TB_FONT_H * 1.4 + 3.0)
+        for i, line in enumerate(req.get("note") or (() if frames else _TB_NOTE)):
+            lines = req.get("note") or (() if frames else _TB_NOTE)
+            # ADS refuses to create empty text, and a blank line is a normal thing to want
+            # in a note: keep the line's height without asking it to draw nothing.
+            design.add_text(layer, line or " ",
+                            (0.0, note_y + (len(lines) - 1 - i) * (TB_FONT_H + 0.6)),
                             SYMBOL_FONT, TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
         tr.commit()
     design.save_design()

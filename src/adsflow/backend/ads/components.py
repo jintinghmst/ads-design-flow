@@ -34,6 +34,8 @@ COMPONENTS = {
     "Integrator": ("ads_behavioral", "IntegratorSML",
                    {"gain_ac": "GainAC", "gain_dc": "GainDC", "r_ref": "Rref"}, CONFIRMED),
     "Delay": ("ads_behavioral", "TimeDelay", {"delay": "Delay", "z_ref": "ZRef"}, CONFIRMED),
+    # one parameter carrying the whole waveform, the way VtPulse carries V_Tran
+    "IPWL": ("ads_sources", "ItPWL", {"expr": "I_Tran"}, CONFIRMED),
     "Limiter": ("ads_behavioral", "LimiterSML",
                 {"gain": "Gain", "v_max": "Vmax", "v_min": "Vmin", "r_out": "Rout"}, CONFIRMED),
     # Tran's enum parameters are INT-valued forms, and the string setter takes neither the form

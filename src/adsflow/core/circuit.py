@@ -178,8 +178,24 @@ class Limiter:
     r_out: float = 50.0
 
 
+@dataclass
+class IPWL:
+    """ADS ads_sources:ItPWL -- a current drawn from n1 to n2, piecewise linear in time.
+
+    This is the electronic load. A resistor cannot be a load step: its current follows
+    whatever the output does, so it hides exactly the droop and recovery a load step is
+    meant to expose, and it cannot be given a slew rate at all. ``points`` is the whole
+    profile -- when it steps, how fast, how long it holds and how often it repeats -- as
+    (second, ampere) pairs.
+    """
+    name: str
+    n1: str
+    n2: str
+    points: list[tuple[float, float]]
+
+
 Element = (R | L | C | VDC | VPulse | Diode | Switch | Comparator | Integrator | Delay
-           | Limiter)
+           | Limiter | IPWL)
 
 
 @dataclass

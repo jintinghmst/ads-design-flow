@@ -1,0 +1,193 @@
+"""The simulation schematic: one sheet, in sections, that runs when you press Simulate.
+
+GENERIC MODEL, NOT MP2888A. The controller reproduces the MP2888A's control law --
+constant on-time with input feed-forward, a trimming integrator, two interleaved phases --
+out of stock ADS parts. It is not the vendor's model and has none of its digital
+behaviour. That label belongs on the sheet, not only in this docstring.
+
+The sheet is laid out by SECTION rather than by component type, because the complaint it
+answers was that the parts were isolated and it was impossible to see where the input was,
+where the load was, or how the switches and the controller were modelled.
+
+Section membership is recorded as each part is added, never inferred from its name
+afterwards. Name matching looked tidy and was not: the gate driver's RGH1 and the
+dead-time AND gate's RGH1 are different parts that a prefix rule reads as one, and it
+would have filed one of them in the wrong frame and reported success.
+
+Both phases are built by the same function, so "Phase 1 and Phase 2 use the same model" is
+true by construction rather than by inspection.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from . import adscot as ac
+from . import circuit as ck
+from .loadprofile import LoadProfile
+
+SECTION_ORDER = ["Input", "Phase 1", "Phase 2", "Control", "Output and Load",
+                 "Auxiliary Power"]
+
+LABEL = "generic model, not MP2888A"
+
+
+class Sheet:
+    """A circuit whose every part knows which frame it belongs in."""
+
+    def __init__(self, title: str):
+        self.circuit = ck.Circuit(title)
+        self.section: dict[str, str] = {}
+
+    def add(self, section: str, *elements) -> None:
+        for e in elements:
+            if e.name in self.section:
+                raise ValueError(f"{e.name} added twice "
+                                 f"({self.section[e.name]} and {section})")
+            self.section[e.name] = section
+        self.circuit.add(*elements)
+
+    def members(self, section: str) -> list[str]:
+        return [n for n, s in self.section.items() if s == section]
+
+    def unassigned(self) -> list[str]:
+        return sorted(e.name for e in self.circuit.elements if e.name not in self.section)
+
+
+@dataclass
+class SheetDesign:
+    """The converter the sheet draws. Values come from the design, not from here."""
+    vin: float = 12.0
+    vout: float = 1.0
+    fsw: float = 400e3
+    phases: int = 2
+    l_h: float = 150e-9
+    l_dcr_ohm: float = 5e-4
+    rds_hs_ohm: float = 2.57e-3
+    rds_ls_ohm: float = 0.88e-3
+    c_sw_f: float = 1.2e-9
+    dead_s: float = 15e-9
+    edge_s: float = 10e-9
+    # input bank, output bank: (total farads, ESR ohms, ESL henries)
+    cin: tuple[float, float, float] = (268e-6, 2.2e-3, 7.1e-10)
+    cout: tuple[float, float, float] = (2.1e-3, 1.0e-3, 5.0e-10)
+    # estimated PCB copper
+    l_hot_h: float = 1e-9
+    r_hot_ohm: float = 5e-3
+    c_vin_pin_f: float = 200e-9
+    r_out_path_ohm: float = 2e-4
+    l_out_path_h: float = 3e-10
+    r_gnd_path_ohm: float = 1e-4
+    l_gnd_path_h: float = 2e-10
+    load: LoadProfile = field(default_factory=LoadProfile)
+    gain_ac: float = 8e3
+
+
+def _phase(k: int, d: SheetDesign) -> list:
+    """One phase. Both phases are this function, so they cannot drift apart."""
+    q = str(k)
+    sw, lx, gh, gl = f"sw{q}", f"lx{q}", f"gh{q}", f"gl{q}"
+    return [
+        ck.Switch(f"SHS{q}", "vic", sw, gh, d.rds_hs_ohm, v_full=1.0, v_th=0.5),
+        ck.Switch(f"SLS{q}", sw, "0", gl, d.rds_ls_ohm, v_full=1.0, v_th=0.5),
+        ck.Diode(f"DLS{q}", "0", sw, "DBODY"), ck.Diode(f"DHS{q}", sw, "vic", "DBODY"),
+        ck.C(f"CSW{q}", sw, "0", d.c_sw_f),
+        ck.L(f"L{q}", sw, lx, d.l_h, ic_a=0.0),
+        ck.R(f"RDCR{q}", lx, "vout", d.l_dcr_ohm),
+    ] + ac.dead_time(q, f"pwm{q}", f"ghl{q}", f"gll{q}", d.dead_s) \
+      + ac.gate_drive(f"DRVH{q}", f"ghl{q}", gh, d.edge_s) \
+      + ac.gate_drive(f"DRVL{q}", f"gll{q}", gl, d.edge_s)
+
+
+def build(d: SheetDesign, tstop_s: float) -> Sheet:
+    """The whole sheet as one circuit, ready to simulate, with its sections recorded."""
+    sh = Sheet(f"two-phase buck, closed loop in ADS ({LABEL})")
+    cin_c, cin_esr, cin_esl = d.cin
+    cout_c, cout_esr, cout_esl = d.cout
+    p = ac.CotParams(fsw=d.fsw, vout=d.vout, vin_nom=d.vin)
+
+    # Input: supply, bulk bank with its own ESR and ESL, then the copper to the IC pin.
+    # The ESR terminates at ground, not the ESL -- see buck._banks for why that matters.
+    sh.add("Input",
+           ck.VDC("VIN", "src", "0", d.vin),
+           ck.R("RSRC", "src", "vin", 0.02),
+           ck.C("CIN", "vin", "cina", cin_c, ic_v=d.vin),
+           ck.L("LIN", "cina", "cinb", cin_esl),
+           ck.R("RIN", "cinb", "0", cin_esr),
+           ck.L("LHOT", "vin", "vh", d.l_hot_h),
+           ck.R("RHOT", "vh", "vic", d.r_hot_ohm),
+           ck.C("CVIC", "vic", "0", d.c_vin_pin_f, ic_v=d.vin))
+
+    for k in range(1, d.phases + 1):
+        sh.add(f"Phase {k}", *_phase(k, d))
+    sh.circuit.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
+
+    sh.add("Output and Load",
+           ck.C("COUT", "vout", "couta", cout_c, ic_v=0.0),
+           ck.L("LOUT", "couta", "coutb", cout_esl),
+           ck.R("ROUT", "coutb", "0", cout_esr),
+           ck.R("ROUTP", "vout", "vop", d.r_out_path_ohm),
+           ck.L("LOUTP", "vop", "vload", d.l_out_path_h),
+           d.load.element("ILOAD", "vload", "lgnd"),
+           ck.R("RGNDP", "lgnd", "lgp", d.r_gnd_path_ohm),
+           ck.L("LGNDP", "lgp", "0", d.l_gnd_path_h))
+
+    sh.add("Control", *ac.feedback("", "sw1", "vout", "fire1", ac.LoopParams(
+        vref=d.vout, gain_ac=d.gain_ac, dead_s=d.dead_s, edge_s=d.edge_s)))
+    sh.add("Control", *ac.one_shot("1", "vic", "fire1", "pwm1", p))
+    if d.phases > 1:
+        # Interleaving: the same trigger delayed by T/n. This is deterministic, and it is
+        # NOT the real part's rotation by measured phase current -- which is why current
+        # sharing stays a question for the Python model, and why the label matters.
+        sh.add("Control",
+               ck.Delay("DPH", "fire1", "fire2", 1 / (d.fsw * d.phases)),
+               ck.R("RDPH", "fire2", "0", 50.0))
+        sh.add("Control", *ac.one_shot("2", "vic", "fire2", "pwm2", p))
+
+    # Auxiliary rails: behavioural sources, labelled as such rather than modelled.
+    sh.add("Auxiliary Power",
+           ck.VDC("V5", "v5", "0", 5.0), ck.R("R5", "v5", "0", 1e3),
+           ck.VDC("V3P3", "v3p3", "0", 3.3), ck.R("R3P3", "v3p3", "0", 1e3))
+
+    sh.circuit.tran = ck.Tran(tstop_s / 20000, tstop_s, 1e-9, True, "gear", None, 1e-4)
+    return sh
+
+
+# The data display the requirement asks for. Voltages are nodes; currents are not, so they
+# are read as the drop across copper that is in the circuit anyway -- the source lead for
+# the input, the inductors' own DCR for each phase, and the output path for the load. No
+# probe components are added to make the display work: a current you can only see by
+# inserting something that is not on the board is not the current the board has.
+DISPLAY_SIGNALS = [
+    ("VIN",            "node",  "vin"),
+    ("input current",  "shunt", ("src", "vin", "r_src")),
+    ("SW1",            "node",  "sw1"),
+    ("SW2",            "node",  "sw2"),
+    ("IL1",            "shunt", ("lx1", "vout", "l_dcr_ohm")),
+    ("IL2",            "shunt", ("lx2", "vout", "l_dcr_ohm")),
+    ("PWM1",           "node",  "pwm1"),
+    ("PWM2",           "node",  "pwm2"),
+    ("VOUT",           "node",  "vout"),
+    ("load current",   "shunt", ("vout", "vop", "r_out_path_ohm")),
+    ("5 V",            "node",  "v5"),
+    ("3.3 V",          "node",  "v3p3"),
+]
+
+
+def display_signals(res, d: SheetDesign) -> dict:
+    """Everything the display has to show, by the name the requirement gives it."""
+    import numpy as np
+    r_src = 0.02
+    out = {"time": np.asarray(res["time"])}
+    for label, kind, how in DISPLAY_SIGNALS:
+        if kind == "node":
+            out[label] = np.asarray(res[how]) if how in res else None
+        else:
+            a, b, attr = how
+            ohm = r_src if attr == "r_src" else getattr(d, attr)
+            out[label] = ((np.asarray(res[a]) - np.asarray(res[b])) / ohm
+                          if a in res and b in res else None)
+    return out
+
+
+def missing_signals(res, d: SheetDesign) -> list[str]:
+    return [k for k, v in display_signals(res, d).items() if v is None]
