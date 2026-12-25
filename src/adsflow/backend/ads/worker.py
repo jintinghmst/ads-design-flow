@@ -1010,6 +1010,14 @@ def _section_plan(names: list, sections: dict, order: list, measure=None) -> tup
     return pos, frames
 
 
+def _tb_section(name: str) -> str:
+    """Which functional column a testbench part belongs to."""
+    for pattern, title in TB_COLUMNS:
+        if re.match(pattern, name):
+            return title
+    return "13. other"
+
+
 def _tb_plan(names: list) -> tuple:
     """Lay the testbench out in two passes.
 
@@ -1052,14 +1060,19 @@ def transient(req: dict) -> dict:
         design.clear_design()
         names = [e["name"] for e in req["placed"]]
         sections = req.get("sections") or {}
-        frames = []
-        if sections:
-            pos, frames = _section_plan(
-                names, sections, req.get("section_order") or [],
-                measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT))
-            headings = []
-        else:
-            pos, headings = _tb_plan(names)
+        order = list(req.get("section_order") or [])
+        if not sections:
+            # A caller that does not group its own parts still gets frames: the functional
+            # columns the open-loop testbench already used ARE sections, so there is no
+            # reason for one sheet in the library to be laid out one way and the rest
+            # another. Every adsflow sheet is drawn the same, which is what makes a stale
+            # one recognisable rather than merely different.
+            sections = {n: _tb_section(n) for n in names}
+            order = [t for _, t in TB_COLUMNS] + ["13. other"]
+        pos, frames = _section_plan(
+            names, sections, order,
+            measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT))
+        headings = []
         placed_insts = {}
         for e in req["placed"]:
             lib, cell = e["model"].split(":", 1)
