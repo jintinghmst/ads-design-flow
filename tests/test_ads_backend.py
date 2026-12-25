@@ -33,7 +33,9 @@ def test_the_buck_testbench_renders_to_ads_components():
     assert by["VGH"]["model"] == "ads_sources:VtPulse" and by["VGH"]["params"]["Period"] == "2.5e-06 s"
     assert by["SHS"]["pins"] == {"1": "vic", "2": "sw", "3": "gh", "4": "0"}
     # ADS holds an SDD's port equations in one repeated parameter, as [port, weight, equation]
-    assert by["SHS"]["params"]["SDD"] == [["1", "0", "_v1*(1e-06 + min(max(_v2/5, 0), 1)/0.1)"],
+    # the gate threshold defaults to zero, so this is the same straight ramp from zero volts
+    # it always was; a controller-driven switch sets v_th and the subtraction starts to bite
+    assert by["SHS"]["params"]["SDD"] == [["1", "0", "_v1*(1e-06 + min(max((_v2-0)/5, 0), 1)/0.1)"],
                                           ["2", "0", "_v2/1e9"]]
     assert by["DBODY"]["model"] == "ads_rflib:Diode_Model" and by["DLS"]["params"] == {"Model": "DBODY"}
     # UseInitCond and IntegMethod have to be emitted, not just carried in ck.Tran: without

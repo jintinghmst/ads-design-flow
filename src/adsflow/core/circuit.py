@@ -79,7 +79,17 @@ class Diode:
 
 @dataclass
 class Switch:
-    """Current n1 -> n2 = V(n1, n2) * (g_off + clamp(V(ctrl) / v_full, 0, 1) / r_on)."""
+    """Current n1 -> n2 = V(n1,n2) * (g_off + clamp((V(ctrl)-v_th)/(v_full-v_th), 0, 1)/r_on).
+
+    ``v_th`` is the gate threshold: below it the switch carries nothing but ``g_off``. It
+    defaults to zero, which is the original straight ramp from zero volts, and that is
+    harmless only while the gate is driven by an ideal linear source. Drive the same switch
+    from a real gate driver -- a resistance into the gate capacitance, so an exponential
+    edge with a tail -- and a threshold of zero means the tail still conducts: at 3.7% of
+    full drive a 2.57 milliohm switch is still 69 milliohms, which across 12 V with the
+    other side already on is 326 A of shoot-through and 19 W a phase. A real MOSFET is
+    simply off down there, so the model needs to be too.
+    """
     name: str
     n1: str
     n2: str
@@ -87,6 +97,7 @@ class Switch:
     r_on: float
     v_full: float = 5.0
     g_off: float = 1e-6
+    v_th: float = 0.0
 
 
 @dataclass

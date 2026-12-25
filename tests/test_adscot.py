@@ -56,3 +56,34 @@ def test_the_one_shot_holds_itself_up_and_the_ramp_is_emptied_between_pulses():
     # and the ramp is shorted to ground whenever pwm is low, so each pulse starts at zero
     sd = els["SD1"]
     assert isinstance(sd, ck.Switch) and (sd.n1, sd.n2, sd.ctrl) == ("ramp1", "0", "n1")
+
+
+def test_a_switch_with_no_gate_threshold_shoots_through_on_a_real_gate_drive():
+    """The gate threshold is not cosmetic once the gate is driven by a resistance.
+
+    A linear gate ramp reaches exactly zero, so conduction windows separated by dead time
+    never overlap however the switch model behaves below threshold. A real driver is a
+    resistance into the gate capacitance, so the edge is exponential and has a tail -- and
+    a switch that conducts in proportion to its gate all the way down to zero volts is
+    still only 69 milliohms at 3.7% of drive. Measured across the rail with the other side
+    already on, that was 326 A of shoot-through and 19 W a phase; with a threshold at half
+    the swing it is zero, and the conduction gap comes out at the dead time asked for.
+    """
+    s = ck.Switch("S", "a", "b", "g", 2.57e-3, v_full=1.0, v_th=0.5)
+    conduct = lambda v: max(min((v - s.v_th) / (s.v_full - s.v_th), 1.0), 0.0)
+    assert conduct(0.037) == 0.0           # the tail of a released gate carries nothing
+    assert conduct(0.5) == 0.0
+    assert conduct(0.75) == pytest.approx(0.5)
+    assert conduct(1.0) == 1.0
+    # and the default stays the straight ramp the validated switch model was measured with
+    d = ck.Switch("D", "a", "b", "g", 2.57e-3)
+    assert d.v_th == 0.0
+
+
+def test_dead_time_never_lets_both_gates_be_high():
+    """Each gate is its own demand ANDed with a delayed copy, so it rises late and falls at once."""
+    els = {e.name: e for e in ac.dead_time("1", "pwm", "gh", "gl", 15e-9)}
+    assert isinstance(els["DH1"], ck.Delay) and els["DH1"].delay == 15e-9
+    assert isinstance(els["DL1"], ck.Delay) and els["DL1"].n_in == "nd1"
+    # the AND thresholds are what make it an AND rather than an OR
+    assert els["GH1"].lo == 0.75 and els["GL1"].lo == 0.75

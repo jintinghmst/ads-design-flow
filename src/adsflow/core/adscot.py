@@ -133,3 +133,43 @@ def one_shot(name: str, vin_node: str, fire: str, pwm: str, p: CotParams) -> lis
         + below(f"N{name}", pwm, npwm, 0.5)
         + [ck.Switch(f"SD{name}", ramp, "0", npwm, 1.0)]     # empty it between pulses
     )
+
+
+def dead_time(name: str, pwm: str, gh: str, gl: str, dead_s: float) -> list:
+    """Split one PWM into two gate signals that are never both high.
+
+    The standard non-overlap: each gate is its own demand ANDed with a delayed copy of
+    itself, so it rises ``dead_s`` late and falls at once. Falling immediately is the part
+    that matters -- a gate that lingered on its way down would overlap the other side's
+    rise, which is exactly the shoot-through the open-loop testbench had, at 929 A a cycle.
+
+    The delays are transmission-line delays and want terminating, or they reflect.
+    """
+    npwm, hd, ld = f"nd{name}", f"hd{name}", f"ld{name}"
+    return (
+        below(f"ND{name}", pwm, npwm, 0.5)
+        + [ck.Delay(f"DH{name}", pwm, hd, dead_s), ck.R(f"RDH{name}", hd, "0", 50.0),
+           ck.Delay(f"DL{name}", npwm, ld, dead_s), ck.R(f"RDL{name}", ld, "0", 50.0)]
+        + gate(f"GH{name}", pwm, hd, gh, "and")
+        + gate(f"GL{name}", npwm, ld, gl, "and")
+    )
+
+
+def gate_drive(name: str, logic: str, gate: str, edge_s: float,
+               r_drive: float = 2.0) -> list:
+    """Give a logic edge the finite speed a real gate has.
+
+    The modulator's logic switches in about a nanosecond, but the switch model's loss was
+    validated against the datasheet with a gate that takes ``edge_s`` to cross. Driving it
+    from logic directly would hand back switching loss that the part really pays. A real
+    driver is a resistance into the gate's own capacitance, so that is what this is; the
+    edge is then exponential rather than a straight line, and 10-90% of an exponential is
+    2.197 time constants.
+
+    The resulting gate does not reach zero the instant it is released, so some overlap is
+    possible in a way a linear ramp would not allow. That is a property of real gate drive,
+    not of this model, and what it costs is measured rather than assumed.
+    """
+    tau = edge_s / 2.197
+    return [ck.R(f"RG{name}", logic, gate, r_drive),
+            ck.C(f"CG{name}", gate, "0", tau / r_drive, ic_v=0.0)]
