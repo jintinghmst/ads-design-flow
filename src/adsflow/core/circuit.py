@@ -159,7 +159,27 @@ class Delay:
     z_ref: float = 50.0
 
 
-Element = R | L | C | VDC | VPulse | Diode | Switch | Comparator | Integrator | Delay
+@dataclass
+class Limiter:
+    """ADS ads_behavioral:LimiterSML. Two pins, in then out.
+
+    Measured on ADS 2026: unity slope inside the band and a hard stop at 0.0501 V for a
+    0.05 V clamp. Placed in FRONT of an integrator it is anti-windup -- the integrator
+    never sees an error bigger than the band, so a start-up that begins a whole volt away
+    from the set point cannot charge it to somewhere it takes milliseconds to come back
+    from.
+    """
+    name: str
+    n_in: str
+    n_out: str
+    v_min: float
+    v_max: float
+    gain: float = 1.0
+    r_out: float = 50.0
+
+
+Element = (R | L | C | VDC | VPulse | Diode | Switch | Comparator | Integrator | Delay
+           | Limiter)
 
 
 @dataclass

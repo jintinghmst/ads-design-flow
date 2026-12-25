@@ -262,6 +262,9 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
                 {"gain_ac": e.gain_ac, "gain_dc": e.gain_dc, "r_ref": e.r_ref})
         elif isinstance(e, ck.Delay):
             put("Delay", e.name, {"1": e.n_in, "2": e.n_out}, {"delay": e.delay, "z_ref": e.z_ref})
+        elif isinstance(e, ck.Limiter):
+            put("Limiter", e.name, {"1": e.n_in, "2": e.n_out},
+                {"gain": e.gain, "v_max": e.v_max, "v_min": e.v_min, "r_out": e.r_out})
         elif isinstance(e, ck.Switch):
             # I[1,0]: the current through the switch; I[2,0]: the control port, left all but open
             span = max(e.v_full - e.v_th, 1e-12)

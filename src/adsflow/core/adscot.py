@@ -173,3 +173,59 @@ def gate_drive(name: str, logic: str, gate: str, edge_s: float,
     tau = edge_s / 2.197
     return [ck.R(f"RG{name}", logic, gate, r_drive),
             ck.C(f"CG{name}", gate, "0", tau / r_drive, ic_v=0.0)]
+
+
+@dataclass
+class LoopParams:
+    """The feedback around one phase.
+
+    ``r_inj``/``c_inj`` are the ripple injection network. Constant-on-time needs a ramp at
+    the comparator that is comfortably larger than the output's own ripple, or it fires on
+    noise; this makes one by feeding the switch node's square wave through an RC, which is
+    what a real COT design does.
+
+    ``trim_clamp`` is deliberately wide. The feedback node sits at the average of the
+    switch node and the trim, so a millivolt of trim moves the regulated output by two,
+    and the offset it has to cancel is the gap between the ripple's valley -- which is
+    what the comparator actually regulates -- and its mean. At 50 mV the trim saturated
+    and the output sat 140 mV low; at 300 mV it reaches the set point.
+
+    ``err_clamp`` is the anti-windup, and it goes in FRONT of the integrator. Start-up
+    begins a whole volt from the set point, and an integrator allowed to see that error
+    charges to somewhere it takes milliseconds to come back from: the first attempt put
+    the output at 4.7 V and left it there.
+    """
+    vref: float
+    r_inj: float = 100e3
+    c_inj: float = 2.29e-9
+    gain_ac: float = 5e4
+    gain_dc: float = 100.0
+    err_clamp: float = 0.01
+    trim_clamp: float = 0.30
+    dead_s: float = 15e-9
+    edge_s: float = 10e-9
+
+
+def feedback(name: str, sw: str, vout: str, fire: str, lp: LoopParams) -> list:
+    """Ripple injection, the trimming integrator, and the comparator that fires the on-time.
+
+    The trim is injected into the feedback node as a CURRENT, through its own resistor,
+    rather than summed off it. The node has no DC path of its own -- the injection
+    capacitor blocks and the comparator draws nothing -- so it floats to the switch node's
+    average, which in a buck is the output. Tapping it with a summing resistor destroys
+    exactly that, and the loop regulated to five volts instead of one.
+    """
+    inj, trim, raw, err, ecl = f"inj{name}", f"trim{name}", f"raw{name}", f"err{name}", f"ecl{name}"
+    return [
+        ck.R(f"RI{name}", sw, inj, lp.r_inj),
+        ck.R(f"RT{name}", trim, inj, lp.r_inj),
+        ck.C(f"CI{name}", inj, vout, lp.c_inj, ic_v=0.0),
+        ck.VDC(f"VN{name}", f"neg{name}", "0", -lp.vref),
+        ck.R(f"RA{name}", vout, err, 10e3), ck.R(f"RB{name}", f"neg{name}", err, 10e3),
+        ck.R(f"RG{name}", err, "0", PULLDOWN),
+        ck.Limiter(f"LE{name}", err, ecl, -lp.err_clamp, lp.err_clamp),
+        ck.R(f"RE{name}", ecl, "0", 1e6),
+        ck.Integrator(f"IT{name}", ecl, raw, lp.gain_ac, lp.gain_dc),
+        ck.R(f"RR{name}", raw, "0", 1e6),
+        ck.Limiter(f"LT{name}", raw, trim, -lp.trim_clamp, lp.trim_clamp),
+    ] + below(f"CE{name}", inj, fire, lp.vref / 2)   # the node is a half-sum, so is the level

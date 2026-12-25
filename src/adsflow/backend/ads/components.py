@@ -34,6 +34,8 @@ COMPONENTS = {
     "Integrator": ("ads_behavioral", "IntegratorSML",
                    {"gain_ac": "GainAC", "gain_dc": "GainDC", "r_ref": "Rref"}, CONFIRMED),
     "Delay": ("ads_behavioral", "TimeDelay", {"delay": "Delay", "z_ref": "ZRef"}, CONFIRMED),
+    "Limiter": ("ads_behavioral", "LimiterSML",
+                {"gain": "Gain", "v_max": "Vmax", "v_min": "Vmin", "r_out": "Rout"}, CONFIRMED),
     # Tran's enum parameters are INT-valued forms, and the string setter takes neither the form
     # name ("IntegGear") nor a plain label ("Gear") -- only the integer, or for the booleans the
     # word "yes". Confirmed on ADS 2026 by reading ModelParam.definition.formset: IntegForm holds
@@ -50,7 +52,8 @@ UNITS = {"ohm": "Ohm", "henry": "H", "farad": "F", "volt": "V", "ic_a": "A", "ic
          "stop": "s", "step": "s", "i_s": "A", "r_s": "Ohm",
          # comparator thresholds are volts; the integrator's and delay's reference
          # impedances are ohms; the integrator's gains are dimensionless
-         "lo": "V", "hi": "V", "r_ref": "Ohm", "z_ref": "Ohm"}
+         "lo": "V", "hi": "V", "r_ref": "Ohm", "z_ref": "Ohm",
+         "v_min": "V", "v_max": "V", "r_out": "Ohm"}
 
 
 def unverified() -> list[str]:
