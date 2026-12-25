@@ -80,6 +80,11 @@ class SheetDesign:
     l_gnd_path_h: float = 2e-10
     load: LoadProfile = field(default_factory=LoadProfile)
     gain_ac: float = 8e3
+    # Both measured from a run, not assumed. A lossless on-time runs the loop fast, and a
+    # phase lag sized from the nominal frequency interleaves to the wrong angle when the
+    # loop does not keep that frequency.
+    ton_scale: float = 1.0
+    interleave_s: float | None = None
 
 
 def _phase(k: int, d: SheetDesign) -> list:
@@ -103,7 +108,7 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
     sh = Sheet(f"two-phase buck, closed loop in ADS ({LABEL})")
     cin_c, cin_esr, cin_esl = d.cin
     cout_c, cout_esr, cout_esl = d.cout
-    p = ac.CotParams(fsw=d.fsw, vout=d.vout, vin_nom=d.vin)
+    p = ac.CotParams(fsw=d.fsw, vout=d.vout, vin_nom=d.vin, ton_scale=d.ton_scale)
 
     # Input: supply, bulk bank with its own ESR and ESL, then the copper to the IC pin.
     # The ESR terminates at ground, not the ESL -- see buck._banks for why that matters.
@@ -139,7 +144,8 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
         # NOT the real part's rotation by measured phase current -- which is why current
         # sharing stays a question for the Python model, and why the label matters.
         sh.add("Control",
-               ck.Delay("DPH", "fire1", "fire2", 1 / (d.fsw * d.phases)),
+               ck.Delay("DPH", "fire1", "fire2",
+                        d.interleave_s or 1 / (d.fsw * d.phases)),
                ck.R("RDPH", "fire2", "0", 50.0))
         sh.add("Control", *ac.one_shot("2", "vic", "fire2", "pwm2", p))
 

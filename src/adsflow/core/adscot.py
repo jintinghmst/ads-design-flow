@@ -56,6 +56,12 @@ class CotParams:
     # closed form at every input voltage, so the threshold is set for a slightly longer
     # ramp. It is a property of the parts, not of the design.
     reset_delay_s: float = 4.4e-9
+    # Measured correction. The ideal on-time Vout/(Vin*Fs) assumes a lossless converter;
+    # a real one needs a longer one for the same output, and constant-on-time turns that
+    # shortfall into a switching frequency above the design's. Scaling the on-time by the
+    # measured ratio brings the frequency back, and it has to be measured rather than
+    # derived because it depends on every loss in the stage.
+    ton_scale: float = 1.0
 
     @property
     def rc(self) -> float:
@@ -68,14 +74,14 @@ class CotParams:
     @property
     def v_th(self) -> float:
         """Ramp threshold, solved from the exponential at the nominal input."""
-        t = self.on_time(self.vin_nom) + self.reset_delay_s
+        t = self.on_time(self.vin_nom) * self.ton_scale + self.reset_delay_s
         return self.vin_nom * (1 - math.exp(-t / self.rc))
 
     def on_time_modelled(self, vin: float) -> float:
         """What this modulator will actually produce, for comparison with ``on_time``."""
         if self.v_th >= vin:
             return float("inf")
-        return -self.rc * math.log(1 - self.v_th / vin) - self.reset_delay_s
+        return (-self.rc * math.log(1 - self.v_th / vin) - self.reset_delay_s) / self.ton_scale
 
 
 def threshold(name: str, n_in: str, n_out: str, level: float) -> list:
