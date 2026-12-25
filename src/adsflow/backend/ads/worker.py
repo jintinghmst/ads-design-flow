@@ -1120,8 +1120,13 @@ def transient(req: dict) -> dict:
         # reported its old switch equation as a fault in the current model.
         import datetime as _dt
         stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        # Say what the sheet IS, not how new it is. Ranking them by date was wrong the
+        # moment the open-loop testbench was regenerated after the closed-loop sheet: the
+        # banner then told a reader that the real simulation model was superseded by the
+        # testbench it replaced. These are different KINDS of sheet, not versions of each
+        # other, and only the sheet itself knows which kind it is.
         banner = [f"{req['cell']}   --   generated {stamp} by adsflow.",
-                  "If another adsflow sheet in this library is newer, this one is superseded."]
+                  req.get("purpose") or "Purpose not stated by whoever generated this sheet."]
         note_y = 3.0 + len(rows) * (TB_FONT_H + 0.8) + 3.0      # clear of the headings
         if frames:
             note_y = max(note_y, SEC_PAD + TB_FONT_H * 1.4 + 3.0)

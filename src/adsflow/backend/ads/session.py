@@ -205,9 +205,20 @@ class AdsBackend:
         return call_worker(self._req("read_sheet", cell=cell))
 
     # ── simulation ──
+    # What each generated sheet is for, keyed by its bench name. A sheet that does not
+    # say which kind it is cannot be told apart from one that has superseded it.
+    PURPOSE = {
+        "": "OPEN-LOOP verification testbench: fixed-duty gate sources, NO controller. "
+            "Used by the R01-R22 checks. For the closed loop, open <cell>_adsflow_simsheet.",
+        "simsheet": "THE SIMULATION MODEL: two-phase, control loop closed inside ADS. "
+                    "Open this one to see how the converter and its controller are modelled.",
+        "switchcheck": "Standalone power-stage bench: ONE phase, no controller, used to "
+                       "check the switch model against the TDA21472 datasheet.",
+    }
+
     def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "",
                   sections: dict | None = None, section_order: list | None = None,
-                  note: list | None = None) -> dict:
+                  note: list | None = None, purpose: str | None = None) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
@@ -218,7 +229,9 @@ class AdsBackend:
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, placed=placed, tran=tran,
                                     sections=sections or {}, section_order=section_order or [],
-                                    note=note or [], out_dir=str(Path(out_dir) / sub)))
+                                    note=note or [],
+                                    purpose=purpose or self.PURPOSE.get(bench, ""),
+                                    out_dir=str(Path(out_dir) / sub)))
         import numpy as np
         data = dict(np.load(res["npz"]))
         # ADS names a node column after its wire label ("VOUT"), a device column after the device
