@@ -100,7 +100,55 @@ class Tran:
     reltol: float = 1e-4
 
 
-Element = R | L | C | VDC | VPulse | Diode | Switch
+@dataclass
+class Comparator:
+    """ADS ads_behavioral:Comparator -- a WINDOW comparator, not a Schmitt trigger.
+
+    Output is 1 while ``lo < V(n_in) < hi`` and 0 outside, with no hysteresis in either
+    direction: measured on ADS 2026 it rises at lo going up, falls at hi going up, and
+    rises again at hi coming down, each within 0.2 mV of the value set. Two consequences
+    decide how a control loop is built from it. A one-sided threshold is `hi` placed far
+    beyond anything the input reaches. And it cannot latch -- so an on-time is generated
+    by resetting a ramp, not by setting a flip-flop.
+    """
+    name: str
+    n_in: str
+    n_out: str
+    lo: float
+    hi: float
+
+
+@dataclass
+class Integrator:
+    """ADS ads_behavioral:IntegratorSML. Two pins, in then out.
+
+    Measured on ADS 2026: a 0.1 V step with ``gain_ac`` 1000 ramped the output at 200 V/s,
+    so the output rate is about ``2 * gain_ac`` volts per second per volt in. ``gain_dc``
+    bounds the DC gain, which is what stops a pure integrator winding up for ever.
+    """
+    name: str
+    n_in: str
+    n_out: str
+    gain_ac: float
+    gain_dc: float
+    r_ref: float = 50.0
+
+
+@dataclass
+class Delay:
+    """ADS ads_behavioral:TimeDelay. Two pins, in then out.
+
+    Measured on ADS 2026: 2 us asked gave 1.9935 us. It is a transmission-line delay, so
+    the output wants terminating in ``z_ref`` or it reflects.
+    """
+    name: str
+    n_in: str
+    n_out: str
+    delay: float
+    z_ref: float = 50.0
+
+
+Element = R | L | C | VDC | VPulse | Diode | Switch | Comparator | Integrator | Delay
 
 
 @dataclass

@@ -1,0 +1,135 @@
+"""A constant-on-time modulator built from stock ADS parts, so the loop closes inside ADS.
+
+GENERIC MODEL, NOT MP2888A. This reproduces the control LAW the MP2888A uses -- constant
+on-time with input feed-forward, a trimming integrator and interleaved phases -- out of
+parts Keysight ships. It is not the vendor's model and carries none of its digital
+behaviour: no PMBus-set parameters, no telemetry, no internal compensation. Where a number
+depends on the compensation, it is the Python converter model that is authoritative, not
+this. What this buys is the thing fixed-duty pulses cannot give: start-up, load steps,
+short circuit and interleaving under actual control, simulated in ADS.
+
+Everything here is built from ``ads_behavioral:Comparator``, whose behaviour was measured
+on ADS 2026 rather than assumed, because it is not what its name suggests:
+
+* It is a WINDOW comparator. The output is 1 while ``Vlow < Vin < Vhigh`` and 0 outside,
+  rising at Vlow going up, falling at Vhigh going up, and rising AGAIN at Vhigh coming
+  down. Each edge lands within 0.2 mV of the value set.
+* It therefore has no hysteresis, and cannot latch. A one-shot built by setting a flip-flop
+  is not available; this one works by resetting a ramp instead.
+* A one-sided threshold is ``hi`` placed far beyond anything the input reaches.
+* A Schmitt trigger is the same part with its own output summed back into its input, which
+  is what :func:`schmitt` is. Measured against the closed form it switched at 0.3307 V and
+  0.2292 V where 0.3300 and 0.2300 were predicted.
+
+Logic is done by summing into a resistive node and choosing the threshold: two 0/1 signals
+averaged give 0, 0.5 or 1, so a threshold of 0.25 is OR and 0.75 is AND.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from . import circuit as ck
+
+LOGIC_G = 1e3            # summing resistor; the comparator input draws nothing
+PULLDOWN = 1e7           # keeps every logic node defined without loading it
+BIG = 1000.0             # "no upper threshold": far beyond any node in this circuit
+
+
+@dataclass
+class CotParams:
+    """One phase's modulator.
+
+    ``r_ramp``/``c_ramp`` set the on-time scale and ``v_th`` the on-time itself. The ramp
+    charges from the input rail, so the on-time falls as the input rises -- which is the
+    feed-forward that makes the switching frequency roughly constant -- and solving the
+    exponential rather than pretending the ramp is linear is what keeps it accurate: at
+    RC = 4 us the on-time tracked 1/Vin to within 1% of the closed form from 9.6 to 14.4 V,
+    where treating the ramp as a straight line was out by 10%.
+    """
+    fsw: float
+    vout: float
+    vin_nom: float
+    r_ramp: float = 4e3
+    c_ramp: float = 1e-9
+    # Measured reset-path delay: the simulated on-time came out this much SHORT of the
+    # closed form at every input voltage, so the threshold is set for a slightly longer
+    # ramp. It is a property of the parts, not of the design.
+    reset_delay_s: float = 4.4e-9
+
+    @property
+    def rc(self) -> float:
+        return self.r_ramp * self.c_ramp
+
+    def on_time(self, vin: float) -> float:
+        """What constant-on-time control asks for at this input voltage."""
+        return self.vout / (vin * self.fsw)
+
+    @property
+    def v_th(self) -> float:
+        """Ramp threshold, solved from the exponential at the nominal input."""
+        t = self.on_time(self.vin_nom) + self.reset_delay_s
+        return self.vin_nom * (1 - math.exp(-t / self.rc))
+
+    def on_time_modelled(self, vin: float) -> float:
+        """What this modulator will actually produce, for comparison with ``on_time``."""
+        if self.v_th >= vin:
+            return float("inf")
+        return -self.rc * math.log(1 - self.v_th / vin) - self.reset_delay_s
+
+
+def threshold(name: str, n_in: str, n_out: str, level: float) -> list:
+    """``n_out`` is 1 while V(``n_in``) is above ``level``."""
+    return [ck.Comparator(name, n_in, n_out, level, BIG),
+            ck.R(f"R{name}", n_out, "0", PULLDOWN)]
+
+
+def below(name: str, n_in: str, n_out: str, level: float) -> list:
+    """``n_out`` is 1 while V(``n_in``) is below ``level``."""
+    return [ck.Comparator(name, n_in, n_out, -BIG, level),
+            ck.R(f"R{name}", n_out, "0", PULLDOWN)]
+
+
+def gate(name: str, a: str, b: str, n_out: str, op: str) -> list:
+    """Two 0/1 signals averaged into one node: 0.25 reads it as OR, 0.75 as AND."""
+    level = {"or": 0.25, "and": 0.75}[op]
+    return [ck.R(f"R{name}A", a, f"s{name}", LOGIC_G),
+            ck.R(f"R{name}B", b, f"s{name}", LOGIC_G),
+            ck.R(f"R{name}G", f"s{name}", "0", PULLDOWN)] + \
+        threshold(name, f"s{name}", n_out, level)
+
+
+def schmitt(name: str, n_in: str, n_out: str, level: float,
+            r_in: float = 1e3, r_fb: float = 10e3) -> list:
+    """A latching comparator: rises at ``level*(1+r_in/r_fb)``, falls ``r_in/r_fb`` below it.
+
+    The window comparator has no memory of its own. Summing its output back into its input
+    gives it some: once the output is high it holds its own input up, so the input has to
+    fall further to let go.
+    """
+    s = f"s{name}"
+    return [ck.R(f"R{name}I", n_in, s, r_in),
+            ck.R(f"R{name}F", n_out, s, r_fb),
+            ck.C(f"C{name}", s, "0", 1e-12)] + threshold(name, s, n_out, level)
+
+
+def one_shot(name: str, vin_node: str, fire: str, pwm: str, p: CotParams) -> list:
+    """``pwm`` goes high when ``fire`` does and stays high for one on-time.
+
+    There is no flip-flop in it. ``pwm`` is held up by its own feedback through the OR, and
+    let go when the ramp passes its threshold; the ramp is held at zero whenever ``pwm`` is
+    low, so the next trigger starts it from the same place. Resetting a ramp this way is
+    what the parts allow -- an earlier version that let the reset follow the comparator
+    directly chattered 568 times in 5 us, because nothing held the reset on long enough to
+    empty the ramp.
+    """
+    m, ok, npwm, ramp = f"m{name}", f"ok{name}", f"n{name}", f"ramp{name}"
+    return (
+        gate(f"M{name}", fire, pwm, m, "or")        # set, or keep what is already set
+        + gate(f"P{name}", m, ok, pwm, "and")       # ... for as long as the ramp allows
+        + [ck.R(f"RR{name}", vin_node, ramp, p.r_ramp),      # charges from the input rail
+           ck.C(f"CR{name}", ramp, "0", p.c_ramp, ic_v=0.0)]
+        + below(f"K{name}", ramp, ok, p.v_th)
+        + below(f"N{name}", pwm, npwm, 0.5)
+        + [ck.Switch(f"SD{name}", ramp, "0", npwm, 1.0)]     # empty it between pulses
+    )

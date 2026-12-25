@@ -28,6 +28,12 @@ COMPONENTS = {
     # one repeated parameter "SDD" whose value is a list of [port, weight, equation] triples
     # (the GUI shows them as I[1,0], I[2,0]); there is no parameter called "I[1,0]".
     "Switch": ("ads_datacmps", "SDD2P", {"equation": "SDD"}, CONFIRMED),
+    # Two pins, in then out -- not (+in, -in, out). Vlow/Vhigh are INPUT thresholds, and the
+    # output is 0 or 1 regardless of what they are set to.
+    "Comparator": ("ads_behavioral", "Comparator", {"lo": "Vlow", "hi": "Vhigh"}, CONFIRMED),
+    "Integrator": ("ads_behavioral", "IntegratorSML",
+                   {"gain_ac": "GainAC", "gain_dc": "GainDC", "r_ref": "Rref"}, CONFIRMED),
+    "Delay": ("ads_behavioral", "TimeDelay", {"delay": "Delay", "z_ref": "ZRef"}, CONFIRMED),
     # Tran's enum parameters are INT-valued forms, and the string setter takes neither the form
     # name ("IntegGear") nor a plain label ("Gear") -- only the integer, or for the booleans the
     # word "yes". Confirmed on ADS 2026 by reading ModelParam.definition.formset: IntegForm holds
@@ -41,7 +47,10 @@ COMPONENTS = {
 # value units ADS accepts in parameter strings (confirmed: "3.0 kOhm", "1.0 uF", "2 nH", "10 pF")
 UNITS = {"ohm": "Ohm", "henry": "H", "farad": "F", "volt": "V", "ic_a": "A", "ic_v": "V",
          "low": "V", "high": "V", "delay": "s", "rise": "s", "fall": "s", "width": "s", "period": "s",
-         "stop": "s", "step": "s", "i_s": "A", "r_s": "Ohm"}
+         "stop": "s", "step": "s", "i_s": "A", "r_s": "Ohm",
+         # comparator thresholds are volts; the integrator's and delay's reference
+         # impedances are ohms; the integrator's gains are dimensionless
+         "lo": "V", "hi": "V", "r_ref": "Ohm", "z_ref": "Ohm"}
 
 
 def unverified() -> list[str]:

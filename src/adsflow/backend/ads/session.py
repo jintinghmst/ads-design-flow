@@ -255,6 +255,13 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
                                                                    "width", "period")})
         elif isinstance(e, ck.Diode):
             put("Diode", e.name, {"1": e.anode, "2": e.cathode}, {"model": e.model})
+        elif isinstance(e, ck.Comparator):
+            put("Comparator", e.name, {"1": e.n_in, "2": e.n_out}, {"lo": e.lo, "hi": e.hi})
+        elif isinstance(e, ck.Integrator):
+            put("Integrator", e.name, {"1": e.n_in, "2": e.n_out},
+                {"gain_ac": e.gain_ac, "gain_dc": e.gain_dc, "r_ref": e.r_ref})
+        elif isinstance(e, ck.Delay):
+            put("Delay", e.name, {"1": e.n_in, "2": e.n_out}, {"delay": e.delay, "z_ref": e.z_ref})
         elif isinstance(e, ck.Switch):
             # I[1,0]: the current through the switch; I[2,0]: the control port, left all but open
             eq = f"_v1*({e.g_off:g} + min(max(_v2/{e.v_full:g}, 0), 1)/{e.r_on:.9g})"
