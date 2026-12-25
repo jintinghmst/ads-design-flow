@@ -126,8 +126,14 @@ def _set_param(inst, name: str, value: str):
     try:
         inst.parameters[name].value = value
     except Exception as e:
-        raise ValueError(f"{inst.cell_name}: no parameter {name!r} (component parameters: {names}); "
-                         f"fix backend/ads/components.py") from e
+        # Say WHY. This used to report every failure as "no parameter", so a name that
+        # existed but rejected its value read as a name that did not exist, and the real
+        # cause -- a repeated parameter wanting an index, a string wanting quotes -- was
+        # thrown away with the exception that carried it.
+        known = name in (names or ())
+        why = ("the value was not accepted" if known else "no such parameter")
+        raise ValueError(f"{inst.cell_name}.{name}: {why}: {type(e).__name__}: {e} "
+                         f"(value was {value!r}; component parameters: {names})") from e
 
 
 def _set_prop(inst, key: str, value: str):
@@ -1094,11 +1100,20 @@ def transient(req: dict) -> dict:
             rows[r] = x + w + 1.5
             design.add_text(layer, title, (x, 3.0 + r * (TB_FONT_H + 0.8)), SYMBOL_FONT,
                             TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
+        # Every sheet says what it is and when it was made. A workspace accumulates cells
+        # -- an open-loop testbench, a switch bench, half-step copies -- and they look
+        # equally plausible from the browser, so the obvious thing to open is whichever
+        # was opened last. Somebody duly opened the superseded open-loop testbench and
+        # reported its old switch equation as a fault in the current model.
+        import datetime as _dt
+        stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        banner = [f"{req['cell']}   --   generated {stamp} by adsflow.",
+                  "If another adsflow sheet in this library is newer, this one is superseded."]
         note_y = 3.0 + len(rows) * (TB_FONT_H + 0.8) + 3.0      # clear of the headings
         if frames:
             note_y = max(note_y, SEC_PAD + TB_FONT_H * 1.4 + 3.0)
-        for i, line in enumerate(req.get("note") or (() if frames else _TB_NOTE)):
-            lines = req.get("note") or (() if frames else _TB_NOTE)
+        for i, line in enumerate(banner + list(req.get("note") or (() if frames else _TB_NOTE))):
+            lines = banner + list(req.get("note") or (() if frames else _TB_NOTE))
             # ADS refuses to create empty text, and a blank line is a normal thing to want
             # in a note: keep the line's height without asking it to draw nothing.
             design.add_text(layer, line or " ",
