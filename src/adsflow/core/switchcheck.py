@@ -190,6 +190,15 @@ def against_datasheet(m: StageModel, points: list, simulate, tol: float = 0.10,
     it is named in the result so it travels with the number. What the comparison does test,
     and what the converter's results actually rest on, is the shape -- whether the modelled
     loss rises with current the way the measured loss does, across the whole range.
+
+    And the fit WILL quietly absorb a wrong input, which is worth knowing before trusting
+    it. This model was first validated with a 10 ns gate edge that no document supported;
+    the datasheet gives 3.94 ns. Re-running at the sourced figure moved the simulated loss
+    down by about 0.15 W at full load and the fitted drive constant up by 0.08 W to meet
+    it, leaving the agreement intact -- 8.8% worst against 6.4%, and the constant no less
+    constant than before (0.19 W of spread against 0.21 W). The shape survived an input
+    error of two and a half times because a free constant was there to take it up. Treat
+    agreement here as evidence about the current dependence only, never about the inputs.
     """
     rows = [stage_loss(m, c, simulate, **run) | {"datasheet_w": w} for c, w in points]
     gap = [r["datasheet_w"] - r["p_stage_w"] for r in rows]
