@@ -69,9 +69,56 @@ def standard_cases(crossover_hz: float = 57e3) -> list[Case]:
     ]
 
 
+def beat_cases(fsw: float = 400e3, slew: float = 2e6, i_low: float = 18.0,
+               ratios=(0.90, 1.00, 1.10)) -> list[Case]:
+    """Repeated load steps AT the switching frequency, which is where sharing breaks.
+
+    Sun, Qiu, Xu and Lee (APEC 2006), "Dynamic Current Sharing Analyses for Multiphase
+    Buck VRs": when the load repeats at a frequency near fs, the phase currents beat at
+    |fs - fLoad|. The output voltage does not show it -- interleaving cancels that
+    component in vo -- but the phase currents have no such cancellation, because each
+    phase's current loop is separate. In their 415 kHz four-phase testbed a 390 kHz load
+    gave 25 kHz oscillations with one phase peaking 90% above its share, and at exactly
+    fs one phase carried 152% more than it should. That is a thermal and saturation
+    problem that steady-state current sharing will never reveal.
+
+    The amplitude here is set by physics, not by choice. At 400 kHz the period is 2.5 us,
+    so a step at the specified 2 A/us can only move about 2.5 A before it has to turn
+    around; the 2 A to 38 A step of R11 takes 18 us and simply does not fit. Asking for
+    it anyway would silently produce a triangle wave at a different amplitude than the
+    label claims, so the swing is computed from the slew rate and the half period.
+    """
+    out = []
+    for r in ratios:
+        f_load = fsw * r
+        half = 1.0 / (2 * f_load)
+        swing = slew * half * 0.5          # ramp up and hold, within the half period
+        # The load is connected at 150 us and the repeated stepping starts at 450 us, not
+        # 300: at 300 the converter was still settling after the load first appeared, and
+        # the gate rightly refused the result -- 3.1% of drift before the event means the
+        # response measured afterwards is partly the tail of something else.
+        lp = LoadProfile(i_low=i_low, i_high=i_low + swing, slew_a_per_s=slew,
+                         connect_s=150e-6, start_s=450e-6,
+                         duration_s=half - swing / slew,
+                         period_s=1.0 / f_load,
+                         repeats=int(300e-6 * f_load))
+        beat = abs(fsw - f_load)
+        out.append(Case(
+            f"Repeated step at {f_load / 1e3:.0f} kHz", tstop_s=900e-6,
+            window_s=(470e-6, 760e-6), load=lp, transient=True,
+            settle_window_s=(340e-6, 440e-6),
+            note=(f"load repeats at {f_load / 1e3:.0f} kHz against a {fsw / 1e3:.0f} kHz "
+                  f"switching frequency; beat at {beat / 1e3:.0f} kHz; "
+                  f"swing {swing:.1f} A, the most {slew / 1e6:g} A/us fits in a half period")))
+    return out
+
+
 @dataclass
 class Result:
     case: str
+    il_mean: list = field(default_factory=list)
+    il_peak: list = field(default_factory=list)
+    il_beat_pp: list = field(default_factory=list)
     vout_mean: float = float("nan")
     vout_min: float = float("nan")
     vout_max: float = float("nan")
@@ -135,9 +182,20 @@ def _measure(res, d: ss.SheetDesign, case: Case) -> dict:
         means = np.array([p.mean() for p in parts])
         out["ripple_v"] = float(np.median([p.max() - p.min() for p in parts]))
         out["drift"] = float(abs(means[-1] - means[0]) / (abs(means.mean()) or 1.0))
-    il1 = (g("lx1") - vo) / d.l_dcr_ohm
-    il2 = (g("lx2") - vo) / d.l_dcr_ohm if "lx2" in res else il1
-    m1, m2 = float(il1[w].mean()), float(il2[w].mean())
+    legs = [(g(f"lx{k}") - vo) / d.l_dcr_ohm for k in range(1, d.phases + 1)
+            if f"lx{k}" in res]
+    means = [float(x[w].mean()) for x in legs]
+    out["il_mean"] = means
+    out["il_peak"] = [float(x[w].max()) for x in legs]
+    # the beat sits far below the switching frequency, so a per-switching-cycle average
+    # strips the ripple and leaves it: that envelope is what overheats a phase
+    out["il_beat_pp"] = []
+    for x in legs:
+        cyc = np.floor((tw - tw[0]) * d.fsw).astype(int)
+        per = [x[w][cyc == j].mean() for j in range(int(cyc.max()) + 1)
+               if (cyc == j).sum() > 4]
+        out["il_beat_pp"].append(float(max(per) - min(per)) if len(per) > 2 else float("nan"))
+    m1, m2 = (means + means)[:2]
     out["il_spread"] = abs(m1 - m2) / max(abs((m1 + m2) / 2), 1e-9)
     p1 = g("pwm1")[w] > 0.5
     u1 = tw[np.flatnonzero(np.diff(p1.astype(int)) > 0)]

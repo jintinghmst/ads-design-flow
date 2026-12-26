@@ -1190,15 +1190,21 @@ def read_sheet(req: dict) -> dict:
     box = lambda b: [float(b.x1), float(b.y1), float(b.x2), float(b.y2)]
     parts = {inst.name: box(inst.bbox) for inst in design.instances
              if inst.cell_name not in SIM_CELLS}
-    rects, texts = [], []
+    rects, texts, wires, kinds = [], [], [], {}
     for shape in design.shapes:
         kind = type(shape).__name__
+        kinds[kind] = kinds.get(kind, 0) + 1
+        if kind in ("Line", "Polyline", "Path"):
+            try:
+                wires.append([[float(pt.x), float(pt.y)] for pt in shape.points])
+            except Exception:
+                wires.append(box(shape.bbox))
         if kind == "Text":
             texts.append({"text": shape.text_string, "bbox": box(shape.bbox)})
         elif kind == "Rect":
             rects.append(box(shape.bbox))
     return {"parts": parts, "rects": rects, "texts": texts,
-            "wires": sum(1 for _ in design.shapes)}
+            "kinds": kinds, "wires": wires}
 
 
 OPS = {"build_schematic": build_schematic, "read_sheet": read_sheet, "read_schematic": read_schematic, "set_fields": set_fields,
