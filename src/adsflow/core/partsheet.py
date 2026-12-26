@@ -72,6 +72,14 @@ def design_values(ctx) -> dict:
         out["phases"] = float(ctx.phases)
     except Exception:
         pass
+    # Edge and dead time: take the DATASHEET figures where they exist. edge_s had been
+    # sitting at an unsourced 10 ns while TDA21472 p.10 gives t_rise = t_fall = 3.94 ns,
+    # and a switch-loss model validated at the wrong edge speed is validated against the
+    # wrong physics even when the total happens to match.
+    for key, name in (("t_rise", "t_rise"), ("t_fall", "t_fall"), ("t_dead", "t_dead")):
+        pr = _val(ctx.p("ic", key))
+        if pr:
+            out[name] = pr
     for role, vref in (("cin", None), ("cout", None)):
         try:
             v = out.get("vout") or 1.0
@@ -164,6 +172,11 @@ def sheet_design_from(ctx, **overrides) -> SheetDesign:
         rds_ls_ohm=dv.get("rds_ls") or 0.88e-3,
         cin=cin, cout=cout,
     )
+    edge = dv.get("t_rise") or dv.get("t_fall")
+    if edge:
+        d.edge_s = edge
+    if dv.get("t_dead"):
+        d.dead_s = dv["t_dead"]
     for k, v in overrides.items():
         setattr(d, k, v)
     return d

@@ -194,8 +194,29 @@ class IPWL:
     points: list[tuple[float, float]]
 
 
+@dataclass
+class SDD2:
+    """A two-port symbolically defined device with equations given directly.
+
+    ``Switch`` is this with one particular pair of equations baked in. Current sharing
+    needs a different pair -- a high-impedance sense across two nodes, driving a current
+    that represents their difference -- and there is no passive way to subtract two node
+    voltages, so it has to be an SDD.
+
+    Port 1 spans ``n1``-``n2`` and port 2 spans ``n3``-``n4``; ``_v1`` and ``_v2`` are
+    those port voltages. Each equation gives the current INTO its port.
+    """
+    name: str
+    n1: str
+    n2: str
+    n3: str
+    n4: str
+    eq1: str
+    eq2: str
+
+
 Element = (R | L | C | VDC | VPulse | Diode | Switch | Comparator | Integrator | Delay
-           | Limiter | IPWL)
+           | Limiter | IPWL | SDD2)
 
 
 @dataclass

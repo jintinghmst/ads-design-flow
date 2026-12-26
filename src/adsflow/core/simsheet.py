@@ -85,6 +85,17 @@ class SheetDesign:
     # loop does not keep that frequency.
     ton_scale: float = 1.0
     interleave_s: float | None = None
+    # Rotation by measured phase current, as a real multiphase controller does, rather
+    # than a fixed T/n delay. DEFAULT OFF, because the rotation built here is worse than
+    # the delay it was meant to improve on: routing every pulse to whichever phase a
+    # 25 us filter says is behind is bang-bang control, and it duly bangs -- one phase
+    # takes every pulse until it overtakes, then the other does. Sharing went from 1.5%
+    # to 80% and the phase currents swung 80 A about a 10 A mean. A real controller
+    # re-decides per pulse against a current reference, it does not hand the whole
+    # on-time to one leg until a slow average tips over. Kept, off, because the fixed
+    # delay cannot express a sharing failure at all and this is the direction that can.
+    rotate: bool = False
+    share_tau_s: float = 25e-6
 
 
 def _phase(k: int, d: SheetDesign) -> list:
@@ -138,17 +149,21 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
            ck.R("RGNDP", "lgnd", "lgp", d.r_gnd_path_ohm),
            ck.L("LGNDP", "lgp", "0", d.l_gnd_path_h))
 
-    sh.add("Control", *ac.feedback("", "sw1", "vout", "fire1", ac.LoopParams(
+    trigger = "fire" if (d.phases > 1 and d.rotate) else "fire1"
+    sh.add("Control", *ac.feedback("", "sw1", "vout", trigger, ac.LoopParams(
         vref=d.vout, gain_ac=d.gain_ac, dead_s=d.dead_s, edge_s=d.edge_s)))
     sh.add("Control", *ac.one_shot("1", "vic", "fire1", "pwm1", p))
     if d.phases > 1:
-        # Interleaving: the same trigger delayed by T/n. This is deterministic, and it is
-        # NOT the real part's rotation by measured phase current -- which is why current
-        # sharing stays a question for the Python model, and why the label matters.
-        sh.add("Control",
-               ck.Delay("DPH", "fire1", "fire2",
-                        d.interleave_s or 1 / (d.fsw * d.phases)),
-               ck.R("RDPH", "fire2", "0", 50.0))
+        if d.rotate:
+            # Each pulse goes to the phase carrying less current, which is what a real
+            # multiphase controller does and what a fixed delay cannot express.
+            sh.add("Control", *ac.rotate("R", "fire", "lx1", "lx2", "fire1", "fire2",
+                                         tau_s=d.share_tau_s))
+        else:
+            sh.add("Control",
+                   ck.Delay("DPH", "fire1", "fire2",
+                            d.interleave_s or 1 / (d.fsw * d.phases)),
+                   ck.R("RDPH", "fire2", "0", 50.0))
         sh.add("Control", *ac.one_shot("2", "vic", "fire2", "pwm2", p))
 
     # Auxiliary rails: behavioural sources, labelled as such rather than modelled.

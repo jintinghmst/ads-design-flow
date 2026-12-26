@@ -235,3 +235,54 @@ def feedback(name: str, sw: str, vout: str, fire: str, lp: LoopParams) -> list:
         ck.R(f"RR{name}", raw, "0", 1e6),
         ck.Limiter(f"LT{name}", raw, trim, -lp.trim_clamp, lp.trim_clamp),
     ] + below(f"CE{name}", inj, fire, lp.vref / 2)   # the node is a half-sum, so is the level
+
+
+def rotate(name: str, fire: str, lx_a: str, lx_b: str, fire_a: str, fire_b: str,
+           tau_s: float = 25e-6, r_in: float = 1e3, r_fb: float = 1e6) -> list:
+    """Send each on-time pulse to whichever phase is carrying less current.
+
+    This is what a multiphase controller actually does, and it is not the same as firing
+    the phases a fixed half-period apart. Sun, Qiu, Xu and Lee (APEC 2006) show why it
+    matters: the phases share one control voltage, and when the load repeats near the
+    switching frequency they sample the ripple on it at different instants, so each gets a
+    different current reference and they beat against each other. A fixed delay forces
+    interleaving and cannot express that mechanism at all -- which is why the beat test
+    run against it showed the same envelope at every load frequency, when a real beat
+    varies sharply with |fs - fLoad|.
+
+    The comparison is made on the AVERAGE current, not the instantaneous one. Two phases
+    half a period apart differ by the whole ripple at every moment -- about 16 mV across
+    the inductors' DCR here -- so comparing instantaneously would just track the ripple and
+    alternate every cycle regardless of who is carrying more. The low pass runs at about
+    ten switching periods, which is the separation a current-sharing loop normally has
+    from the switching it is arbitrating.
+
+    Both phases' currents are read as the drop across their own DCR against a common
+    output node, so the difference of the two ``lx`` nodes IS the difference of the
+    currents; no scaling is needed to compare them.
+
+    MEASURED, AND NOT YET GOOD ENOUGH. Routing every pulse to whichever phase the filter
+    says is behind is bang-bang control: one leg takes every on-time until it overtakes,
+    then the other does. Against the fixed delay's 0.3 to 1.5% sharing this gave 55 to
+    80%, with the phase currents swinging about 80 A around a 10 A mean and the switching
+    no longer periodic. The filter is the problem in both directions -- fast enough to
+    track and it follows the ripple, slow enough to ignore the ripple and it hands over
+    far too late. A real controller compares each phase against a shared current
+    reference every pulse rather than choosing a winner; that is the shape this needs,
+    and it is why ``SheetDesign.rotate`` defaults to False.
+    """
+    d, f, sel, nsel = f"d{name}", f"f{name}", f"sel{name}", f"ns{name}"
+    r_filt = 10e3
+    return (
+        # difference of the two phase currents, sensed without loading either
+        [ck.SDD2(f"XD{name}", lx_a, lx_b, d, "0", "0", "-_v1/1e3"),
+         ck.R(f"RD{name}", d, "0", 1e3),
+         ck.R(f"RF{name}", d, f, r_filt),
+         ck.C(f"CF{name}", f, "0", tau_s / r_filt, ic_v=0.0)]
+        # which phase is ahead, with enough hysteresis not to chatter on the residue
+        + schmitt(f"S{name}", f, sel, 0.0, r_in=r_in, r_fb=r_fb)
+        + below(f"N{name}", sel, nsel, 0.5)
+        # the pulse goes to the one that is behind
+        + gate(f"A{name}", fire, nsel, fire_a, "and")
+        + gate(f"B{name}", fire, sel, fire_b, "and")
+    )
