@@ -221,7 +221,8 @@ def run_case(d: ss.SheetDesign, case: Case, backend, out_dir, sw_abs_max: float 
         res = backend.transient(sh.circuit, out_dir, bench="simsheet",
                                 sections=sh.section, section_order=ss.SECTION_ORDER,
                                 section_row2=ss.SECTION_ROW2, note=note,
-                                roles=sh.role, repeats=sh.repeat)
+                                roles=sh.role, repeats=sh.repeat,
+                                groups=sh.group, spine=sh.spine)
         m = _measure(res, dd, case)
         for k, v in m.items():
             setattr(r, k, v)
@@ -236,7 +237,8 @@ def run_case(d: ss.SheetDesign, case: Case, backend, out_dir, sw_abs_max: float 
         res2 = backend.transient(sh2.circuit, out_dir, bench="simsheet_half",
                                  sections=sh2.section, section_order=ss.SECTION_ORDER,
                                  section_row2=ss.SECTION_ROW2,
-                                 roles=sh2.role, repeats=sh2.repeat)
+                                 roles=sh2.role, repeats=sh2.repeat,
+                                 groups=sh2.group, spine=sh2.spine)
         m2 = _measure(res2, dd, case)
         base = abs(m["vout_mean"]) or 1.0
         r.step_change = abs(m2["vout_mean"] - m["vout_mean"]) / base

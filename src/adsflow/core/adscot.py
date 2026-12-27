@@ -36,6 +36,20 @@ PULLDOWN = 1e7           # keeps every logic node defined without loading it
 BIG = 1000.0             # "no upper threshold": far beyond any node in this circuit
 
 
+def declare(groups: dict | None, label: str, parts: list) -> None:
+    """Record which drawn cluster each of ``parts`` belongs to, when the caller asked.
+
+    A schematic reads as a circuit when the parts that work together sit together and
+    whitespace falls between the groups, so the sheet needs to know the groups. They are
+    recorded here, by the code that builds each group, and never recovered from the names
+    afterwards: that was tried for the phase index and filed the gate parts wrongly.
+    ``groups`` is None for a caller that does not draw, and nothing is recorded.
+    """
+    if groups is not None:
+        for e in parts:
+            groups[e.name] = label
+
+
 @dataclass
 class CotParams:
     """One phase's modulator.
@@ -84,29 +98,35 @@ class CotParams:
         return (-self.rc * math.log(1 - self.v_th / vin) - self.reset_delay_s) / self.ton_scale
 
 
-def threshold(name: str, n_in: str, n_out: str, level: float) -> list:
+def threshold(name: str, n_in: str, n_out: str, level: float, groups: dict | None = None) -> list:
     """``n_out`` is 1 while V(``n_in``) is above ``level``."""
-    return [ck.Comparator(name, n_in, n_out, level, BIG),
-            ck.R(f"R{name}", n_out, "0", PULLDOWN)]
+    parts = [ck.Comparator(name, n_in, n_out, level, BIG),
+             ck.R(f"R{name}", n_out, "0", PULLDOWN)]
+    declare(groups, f"threshold {name}", parts)
+    return parts
 
 
-def below(name: str, n_in: str, n_out: str, level: float) -> list:
+def below(name: str, n_in: str, n_out: str, level: float, groups: dict | None = None) -> list:
     """``n_out`` is 1 while V(``n_in``) is below ``level``."""
-    return [ck.Comparator(name, n_in, n_out, -BIG, level),
-            ck.R(f"R{name}", n_out, "0", PULLDOWN)]
+    parts = [ck.Comparator(name, n_in, n_out, -BIG, level),
+             ck.R(f"R{name}", n_out, "0", PULLDOWN)]
+    declare(groups, f"below {name}", parts)
+    return parts
 
 
-def gate(name: str, a: str, b: str, n_out: str, op: str) -> list:
+def gate(name: str, a: str, b: str, n_out: str, op: str, groups: dict | None = None) -> list:
     """Two 0/1 signals averaged into one node: 0.25 reads it as OR, 0.75 as AND."""
     level = {"or": 0.25, "and": 0.75}[op]
-    return [ck.R(f"R{name}A", a, f"s{name}", LOGIC_G),
-            ck.R(f"R{name}B", b, f"s{name}", LOGIC_G),
-            ck.R(f"R{name}G", f"s{name}", "0", PULLDOWN)] + \
+    parts = [ck.R(f"R{name}A", a, f"s{name}", LOGIC_G),
+             ck.R(f"R{name}B", b, f"s{name}", LOGIC_G),
+             ck.R(f"R{name}G", f"s{name}", "0", PULLDOWN)] + \
         threshold(name, f"s{name}", n_out, level)
+    declare(groups, f"gate {name}", parts)         # the threshold is part of the gate
+    return parts
 
 
 def schmitt(name: str, n_in: str, n_out: str, level: float,
-            r_in: float = 1e3, r_fb: float = 10e3) -> list:
+            r_in: float = 1e3, r_fb: float = 10e3, groups: dict | None = None) -> list:
     """A latching comparator: rises at ``level*(1+r_in/r_fb)``, falls ``r_in/r_fb`` below it.
 
     The window comparator has no memory of its own. Summing its output back into its input
@@ -114,12 +134,15 @@ def schmitt(name: str, n_in: str, n_out: str, level: float,
     fall further to let go.
     """
     s = f"s{name}"
-    return [ck.R(f"R{name}I", n_in, s, r_in),
-            ck.R(f"R{name}F", n_out, s, r_fb),
-            ck.C(f"C{name}", s, "0", 1e-12)] + threshold(name, s, n_out, level)
+    parts = [ck.R(f"R{name}I", n_in, s, r_in),
+             ck.R(f"R{name}F", n_out, s, r_fb),
+             ck.C(f"C{name}", s, "0", 1e-12)] + threshold(name, s, n_out, level)
+    declare(groups, f"schmitt {name}", parts)
+    return parts
 
 
-def one_shot(name: str, vin_node: str, fire: str, pwm: str, p: CotParams) -> list:
+def one_shot(name: str, vin_node: str, fire: str, pwm: str, p: CotParams,
+             groups: dict | None = None) -> list:
     """``pwm`` goes high when ``fire`` does and stays high for one on-time.
 
     There is no flip-flop in it. ``pwm`` is held up by its own feedback through the OR, and
@@ -130,18 +153,22 @@ def one_shot(name: str, vin_node: str, fire: str, pwm: str, p: CotParams) -> lis
     empty the ramp.
     """
     m, ok, npwm, ramp = f"m{name}", f"ok{name}", f"n{name}", f"ramp{name}"
+    charge = [ck.R(f"RR{name}", vin_node, ramp, p.r_ramp),   # charges from the input rail
+              ck.C(f"CR{name}", ramp, "0", p.c_ramp, ic_v=0.0)]
+    reset = [ck.Switch(f"SD{name}", ramp, "0", npwm, 1.0)]   # empty it between pulses
+    declare(groups, f"ramp {name}", charge + reset)
     return (
-        gate(f"M{name}", fire, pwm, m, "or")        # set, or keep what is already set
-        + gate(f"P{name}", m, ok, pwm, "and")       # ... for as long as the ramp allows
-        + [ck.R(f"RR{name}", vin_node, ramp, p.r_ramp),      # charges from the input rail
-           ck.C(f"CR{name}", ramp, "0", p.c_ramp, ic_v=0.0)]
-        + below(f"K{name}", ramp, ok, p.v_th)
-        + below(f"N{name}", pwm, npwm, 0.5)
-        + [ck.Switch(f"SD{name}", ramp, "0", npwm, 1.0)]     # empty it between pulses
+        gate(f"M{name}", fire, pwm, m, "or", groups)   # set, or keep what is already set
+        + gate(f"P{name}", m, ok, pwm, "and", groups)  # ... for as long as the ramp allows
+        + charge
+        + below(f"K{name}", ramp, ok, p.v_th, groups)
+        + below(f"N{name}", pwm, npwm, 0.5, groups)
+        + reset
     )
 
 
-def dead_time(name: str, pwm: str, gh: str, gl: str, dead_s: float) -> list:
+def dead_time(name: str, pwm: str, gh: str, gl: str, dead_s: float,
+              groups: dict | None = None) -> list:
     """Split one PWM into two gate signals that are never both high.
 
     The standard non-overlap: each gate is its own demand ANDed with a delayed copy of
@@ -152,17 +179,19 @@ def dead_time(name: str, pwm: str, gh: str, gl: str, dead_s: float) -> list:
     The delays are transmission-line delays and want terminating, or they reflect.
     """
     npwm, hd, ld = f"nd{name}", f"hd{name}", f"ld{name}"
+    delays = [ck.Delay(f"DH{name}", pwm, hd, dead_s), ck.R(f"RDH{name}", hd, "0", 50.0),
+              ck.Delay(f"DL{name}", npwm, ld, dead_s), ck.R(f"RDL{name}", ld, "0", 50.0)]
+    declare(groups, f"delay {name}", delays)
     return (
-        below(f"ND{name}", pwm, npwm, 0.5)
-        + [ck.Delay(f"DH{name}", pwm, hd, dead_s), ck.R(f"RDH{name}", hd, "0", 50.0),
-           ck.Delay(f"DL{name}", npwm, ld, dead_s), ck.R(f"RDL{name}", ld, "0", 50.0)]
-        + gate(f"GH{name}", pwm, hd, gh, "and")
-        + gate(f"GL{name}", npwm, ld, gl, "and")
+        below(f"ND{name}", pwm, npwm, 0.5, groups)
+        + delays
+        + gate(f"GH{name}", pwm, hd, gh, "and", groups)
+        + gate(f"GL{name}", npwm, ld, gl, "and", groups)
     )
 
 
 def gate_drive(name: str, logic: str, gate: str, edge_s: float,
-               r_drive: float = 2.0) -> list:
+               r_drive: float = 2.0, groups: dict | None = None) -> list:
     """Give a logic edge the finite speed a real gate has.
 
     The modulator's logic switches in about a nanosecond, but the switch model's loss was
@@ -177,8 +206,10 @@ def gate_drive(name: str, logic: str, gate: str, edge_s: float,
     not of this model, and what it costs is measured rather than assumed.
     """
     tau = edge_s / 2.197
-    return [ck.R(f"RG{name}", logic, gate, r_drive),
-            ck.C(f"CG{name}", gate, "0", tau / r_drive, ic_v=0.0)]
+    parts = [ck.R(f"RG{name}", logic, gate, r_drive),
+             ck.C(f"CG{name}", gate, "0", tau / r_drive, ic_v=0.0)]
+    declare(groups, f"gate drive {name}", parts)
+    return parts
 
 
 @dataclass
@@ -212,7 +243,8 @@ class LoopParams:
     edge_s: float = 10e-9
 
 
-def feedback(name: str, sw: str, vout: str, fire: str, lp: LoopParams) -> list:
+def feedback(name: str, sw: str, vout: str, fire: str, lp: LoopParams,
+             groups: dict | None = None) -> list:
     """Ripple injection, the trimming integrator, and the comparator that fires the on-time.
 
     The trim is injected into the feedback node as a CURRENT, through its own resistor,
@@ -222,23 +254,33 @@ def feedback(name: str, sw: str, vout: str, fire: str, lp: LoopParams) -> list:
     exactly that, and the loop regulated to five volts instead of one.
     """
     inj, trim, raw, err, ecl = f"inj{name}", f"trim{name}", f"raw{name}", f"err{name}", f"ecl{name}"
-    return [
+    injection = [
         ck.R(f"RI{name}", sw, inj, lp.r_inj),
         ck.R(f"RT{name}", trim, inj, lp.r_inj),
         ck.C(f"CI{name}", inj, vout, lp.c_inj, ic_v=0.0),
+    ]
+    error = [
         ck.VDC(f"VN{name}", f"neg{name}", "0", -lp.vref),
         ck.R(f"RA{name}", vout, err, 10e3), ck.R(f"RB{name}", f"neg{name}", err, 10e3),
         ck.R(f"RG{name}", err, "0", PULLDOWN),
         ck.Limiter(f"LE{name}", err, ecl, -lp.err_clamp, lp.err_clamp),
         ck.R(f"RE{name}", ecl, "0", 1e6),
+    ]
+    trimmer = [
         ck.Integrator(f"IT{name}", ecl, raw, lp.gain_ac, lp.gain_dc),
         ck.R(f"RR{name}", raw, "0", 1e6),
         ck.Limiter(f"LT{name}", raw, trim, -lp.trim_clamp, lp.trim_clamp),
-    ] + below(f"CE{name}", inj, fire, lp.vref / 2)   # the node is a half-sum, so is the level
+    ]
+    declare(groups, f"ripple injection {name}".strip(), injection)
+    declare(groups, f"error amplifier {name}".strip(), error)
+    declare(groups, f"trim integrator {name}".strip(), trimmer)
+    return (injection + error + trimmer
+            + below(f"CE{name}", inj, fire, lp.vref / 2, groups))   # a half-sum node, half the level
 
 
 def rotate(name: str, fire: str, lx_a: str, lx_b: str, fire_a: str, fire_b: str,
-           tau_s: float = 25e-6, r_in: float = 1e3, r_fb: float = 1e6) -> list:
+           tau_s: float = 25e-6, r_in: float = 1e3, r_fb: float = 1e6,
+           groups: dict | None = None) -> list:
     """Send each on-time pulse to whichever phase is carrying less current.
 
     This is what a multiphase controller actually does, and it is not the same as firing
@@ -273,16 +315,18 @@ def rotate(name: str, fire: str, lx_a: str, lx_b: str, fire_a: str, fire_b: str,
     """
     d, f, sel, nsel = f"d{name}", f"f{name}", f"sel{name}", f"ns{name}"
     r_filt = 10e3
+    # difference of the two phase currents, sensed without loading either
+    sense = [ck.SDD2(f"XD{name}", lx_a, lx_b, d, "0", "0", "-_v1/1e3"),
+             ck.R(f"RD{name}", d, "0", 1e3),
+             ck.R(f"RF{name}", d, f, r_filt),
+             ck.C(f"CF{name}", f, "0", tau_s / r_filt, ic_v=0.0)]
+    declare(groups, f"current sense {name}", sense)
     return (
-        # difference of the two phase currents, sensed without loading either
-        [ck.SDD2(f"XD{name}", lx_a, lx_b, d, "0", "0", "-_v1/1e3"),
-         ck.R(f"RD{name}", d, "0", 1e3),
-         ck.R(f"RF{name}", d, f, r_filt),
-         ck.C(f"CF{name}", f, "0", tau_s / r_filt, ic_v=0.0)]
+        sense
         # which phase is ahead, with enough hysteresis not to chatter on the residue
-        + schmitt(f"S{name}", f, sel, 0.0, r_in=r_in, r_fb=r_fb)
-        + below(f"N{name}", sel, nsel, 0.5)
+        + schmitt(f"S{name}", f, sel, 0.0, r_in=r_in, r_fb=r_fb, groups=groups)
+        + below(f"N{name}", sel, nsel, 0.5, groups)
         # the pulse goes to the one that is behind
-        + gate(f"A{name}", fire, nsel, fire_a, "and")
-        + gate(f"B{name}", fire, sel, fire_b, "and")
+        + gate(f"A{name}", fire, nsel, fire_a, "and", groups)
+        + gate(f"B{name}", fire, sel, fire_b, "and", groups)
     )

@@ -20,7 +20,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ...core import circuit as ck
-from ...core import orient
+from ...core import arrangement, orient
 from ..api import Component, Pin, Placement, Pour, Stackup, Trace, ViaPlacement, config
 from .components import COMPONENTS, UNITS
 from .worker import tree_hash
@@ -262,13 +262,26 @@ class AdsBackend:
                   sections: dict | None = None, section_order: list | None = None,
                   note: list | None = None, purpose: str | None = None,
                   section_row2: list | None = None, roles: dict | None = None,
-                  repeats: dict | None = None) -> dict:
+                  repeats: dict | None = None, groups: dict | None = None,
+                  spine: dict | None = None) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
         ADS holds while someone has that sheet open."""
         circuit.check()
         placed, tran = render(circuit)
+        # the rail, chains and parallel parts of each power section, derived here from
+        # the declared spine so the worker places them and readability() checks them
+        # against the same plan
+        layout = arrangement.plan(placed, spine or {}, sections or {}) if spine else {}
+        if layout:
+            # the rail idiom decides how its parts sit; the per-part rule render() applied
+            # cannot know that a bank's chain stands upright when only its last part
+            # touches ground, so the request carries the layout-aware intent instead
+            intent = orient.plan(placed, layout)
+            for e in placed:
+                o = intent.get(e["name"])
+                e["orient"] = o.as_json() if o else None
         lib, cell = self._cell_library(bench)
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, library=lib, placed=placed, tran=tran,
@@ -276,6 +289,7 @@ class AdsBackend:
                                     sections=sections or {}, section_order=section_order or [],
                                     section_row2=section_row2 or [],
                                     roles=roles or {}, repeats=repeats or {},
+                                    groups=groups or {}, spine=spine or {}, layout=layout,
                                     note=note or [],
                                     purpose=purpose or self.PURPOSE.get(bench, ""),
                                     out_dir=str(Path(out_dir) / sub)))

@@ -131,6 +131,25 @@ def test_the_rule_changes_a_substantial_part_of_the_real_simulation_sheet():
     assert intent["RDCR1"].axis == ori.HORIZONTAL
 
 
+def test_a_chain_to_ground_stands_upright_though_only_its_last_part_touches_ground():
+    """The rule from commit b51c3e3 looked at one part at a time, so a bank's C-ESL-ESR
+    chain was 'two live nodes, lie flat' for all but the ESR. The reference draws the
+    chain as a stack, the planner draws it as a stack, and the first arranged sheet was
+    reported wrong in six places for being right. The layout now informs the intent."""
+    from adsflow.core import arrangement as ar
+    sh = ss.build(ss.SheetDesign(), 1200e-6)
+    placed, _ = sess.render(sh.circuit)
+    alone = ori.plan(placed)
+    assert alone["CIN"].axis == ori.HORIZONTAL           # the per-part rule, on its own
+    layout = ar.plan(placed, sh.spine, sh.section)
+    informed = ori.plan(placed, layout)
+    for n in ("CIN", "LIN", "RIN", "COUT", "LOUT", "ROUT", "ILOAD", "RGNDP", "LGNDP"):
+        assert informed[n].axis == ori.VERTICAL and informed[n].bottom_pin == "2", n
+    assert informed["LHOT"].axis == ori.HORIZONTAL       # a spine part lies along the rail
+    assert informed["DHS1"].axis == ori.HORIZONTAL       # in parallel with the high side
+    assert "SLS1" not in informed                        # a switch is still nobody's to turn
+
+
 def test_both_phases_are_oriented_identically():
     """Repeated sections drawn identically is the one thing a reader could tell at a
     glance, and the last placement change traded it away for shorter wire. Orientation

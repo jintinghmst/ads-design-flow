@@ -414,16 +414,17 @@ def _angle_for(want: dict, geom: dict) -> float:
     if not want or not geom or len(geom) != 2:
         return 0.0
     axis = want.get("axis")
-    bottom = want.get("bottom_pin")
+    bottom, left = want.get("bottom_pin"), want.get("left_pin")
     (ka, pa), (kb, pb) = sorted(geom.items())
     for deg in ANGLES:
         ra, rb = _rotate(pa, deg), _rotate(pb, deg)
         if _axis_of(ra, rb) != axis:
             continue
-        if bottom is None:
-            return deg
-        if (ka if ra[1] < rb[1] else kb) == str(bottom):
-            return deg
+        if bottom is not None and (ka if ra[1] < rb[1] else kb) != str(bottom):
+            continue
+        if left is not None and (ka if ra[0] < rb[0] else kb) != str(left):
+            continue
+        return deg
     return 0.0
 
 
@@ -1187,34 +1188,8 @@ def _relax(pos: dict, placed: list, sections: dict, roles: dict | None = None,
     # phase legs came out in different slot orders because each was optimised alone, so
     # the one thing a reader could previously tell at a glance -- that these are two
     # copies of one circuit -- was lost in exchange for shorter wire.
-    # Which sections are copies of one circuit, and which part of that circuit each part
-    # is, both come from the builder when it says so. The trailing-digit rules below are
-    # the fallback for a caller that records neither, and they are only half right: a
-    # section called "Phase 2" does end in its index, but a part called RGH2A carries it
-    # in the middle, and stripping a trailing digit leaves RGH1A and RGH2A as different
-    # parts that then land in different slots.
-    twins: dict = {}
-    if repeats:
-        for sec in by_section:
-            if repeats.get(sec):
-                twins.setdefault(repeats[sec], []).append(sec)
-    else:
-        for sec, members in by_section.items():
-            base = re.sub(r"\d+$", "", sec).strip()
-            if base != sec.strip():
-                twins.setdefault(base, []).append(sec)
-    mirrored = {b: sorted(v) for b, v in twins.items() if len(v) > 1}
-
-    def role_of(name: str):
-        """What this part is within its repeated section, or None if nobody knows.
-
-        None is returned rather than a guess when the builder supplied roles and this part
-        is not among them: the part is then reported as unaligned instead of being filed
-        somewhere plausible and wrong, which is how the trailing-digit rule failed.
-        """
-        if roles:
-            return roles.get(name)
-        return re.sub(r"\d+$", "", name)
+    mirrored = _twins(by_section, repeats)
+    role_of = _role_fn(roles)
 
     for _ in range(rounds):
         improved = False
@@ -1234,36 +1209,247 @@ def _relax(pos: dict, placed: list, sections: dict, roles: dict | None = None,
             break
 
     # and then force the repeats to match the first of their kind, part for part
+    for group in mirrored.values():
+        lead, rest = group[0], group[1:]
+        rank = _ranks(pos, by_section[lead], role_of)
+        for sec in rest:
+            slots = sorted((pos[n] for n in by_section[sec]),
+                           key=lambda q: (-q[1], q[0]))
+            keyed = sorted(by_section[sec], key=lambda n: rank.get(role_of(n), 1e9))
+            for name, slot in zip(keyed, slots):
+                pos[name] = slot
+    return pos, _alignment(pos, by_section, mirrored, role_of)
+
+
+def _twins(by_section: dict, repeats: dict | None) -> dict:
+    """Which sections are copies of one circuit: {group: [sections]}, groups of two or more.
+
+    From the builder when it says so. The trailing-digit rule is the fallback for a caller
+    that records nothing, and it is only half right: a section called "Phase 2" does end
+    in its index, but a part called RGH2A carries it in the middle, which is why the
+    parts' roles come from the builder too (see _role_fn)."""
+    twins: dict = {}
+    if repeats:
+        for sec in by_section:
+            if repeats.get(sec):
+                twins.setdefault(repeats[sec], []).append(sec)
+    else:
+        for sec in by_section:
+            base = re.sub(r"\d+$", "", sec).strip()
+            if base != sec.strip():
+                twins.setdefault(base, []).append(sec)
+    return {b: sorted(v) for b, v in twins.items() if len(v) > 1}
+
+
+def _role_fn(roles: dict | None):
+    """What a part is within its repeated section, or None if nobody knows.
+
+    None rather than a guess when the builder supplied roles and this part is not among
+    them: the part is then reported as unaligned instead of being filed somewhere
+    plausible and wrong, which is how the trailing-digit rule failed."""
+    def role_of(name: str):
+        if roles:
+            return roles.get(name)
+        return re.sub(r"\d+$", "", name)
+    return role_of
+
+
+def _ranks(pos: dict, members: list, role_of) -> dict:
+    """role -> its slot index in ``members``, slots read top row first, left to right."""
+    order = sorted(members, key=lambda n: (-pos[n][1], pos[n][0]))
+    return {role_of(n): i for i, n in enumerate(order) if role_of(n) is not None}
+
+
+def _alignment(pos: dict, by_section: dict, mirrored: dict, role_of) -> dict:
+    """How well each repeated section matches the first of its kind, measured from where
+    each part ENDED UP against the slot its counterpart holds in the lead.
+
+    Counting the parts whose key was merely recognised overstates it badly: on the sheet
+    this replaced it reported 21 of 27 where only 4 of 27 had actually landed in their
+    counterpart's place, because six unkeyed parts sort to the end and shift every slot
+    after them."""
     report = {"repeat_groups": len(mirrored), "repeat_parts_aligned": 0,
               "repeat_parts_unaligned": []}
     for group in mirrored.values():
         lead, rest = group[0], group[1:]
-        order = sorted(by_section[lead], key=lambda n: (-pos[n][1], pos[n][0]))
-        rank = {}
-        for i, n in enumerate(order):
-            r = role_of(n)
-            if r is not None:
-                rank[r] = i
+        rank = _ranks(pos, by_section[lead], role_of)
         for sec in rest:
-            slots = sorted((pos[n] for n in by_section[sec]),
-                           key=lambda q: (-q[1], q[0]))
-            members = by_section[sec]
-            keyed = sorted(members, key=lambda n: rank.get(role_of(n), 1e9))
-            for name, slot in zip(keyed, slots):
-                pos[name] = slot
-            # Measured from where each part ENDED UP, against the place its counterpart
-            # holds in the lead. Counting the parts whose key was merely recognised
-            # overstates it badly: on the sheet this replaced it reported 21 of 27 where
-            # only 4 of 27 had actually landed in their counterpart's place, because six
-            # unkeyed parts sort to the end and shift every slot after them.
-            placed_order = sorted(members, key=lambda n: (-pos[n][1], pos[n][0]))
+            placed_order = sorted(by_section[sec], key=lambda n: (-pos[n][1], pos[n][0]))
             for j, n in enumerate(placed_order):
                 if rank.get(role_of(n)) == j:
                     report["repeat_parts_aligned"] += 1
                 else:
                     report["repeat_parts_unaligned"].append(n)
     report["repeat_parts_unaligned"].sort()
-    return pos, report
+    return report
+
+
+# ── arranging a section: the rail and its shunts, then the clusters ──
+# Every good reference draws the current path as a rail running left to right, with the
+# series parts in it and the shunt parts hanging below the node they sit on, upright, side
+# by side, down to a ground symbol; the parts that work together sit together; and the
+# whitespace falls between those clusters. The core derives the rail, the chains and the
+# clusters (core/arrangement.py) and sends them as plain data; this turns them into
+# coordinates. Lengths are schematic units, in which a two-pin symbol is 1.0 pin to pin.
+RAIL_PITCH = 3.0        # between the shunt columns under one node
+CHAIN_GAP = 1.0         # from one chain member's bottom pin to the next one's top pin
+SPINE_LEAD = 1.5        # from a node's last column to the first pin of the spine part after it
+NODE_GAP = 1.5          # from a spine part's far pin to the next node's first column
+PARALLEL_DROP = 2.0     # a part in parallel with a spine part sits this far under it
+CLUSTER_PITCH = 3.0     # between the parts of one cluster
+CLUSTER_GAP = 4.5       # between clusters
+BAND_GAP = 4.5          # between the rail band and the clusters, and between cluster rows
+MAX_ROW_W = 36.0        # a row of clusters wraps past this width
+# A part's label is not in its bbox (measured on ADS 2026: inst.bbox is the bare symbol,
+# 1.00 x 0.25 for a C), so how far labels reach is not known from here and the pitches
+# above are conservative rather than measured. Tighten them once read_sheet sees labels.
+
+
+def _anchor(geom: dict, model: str, pin: str, at: tuple, angle: float) -> tuple:
+    """The origin that puts ``pin`` of a symbol at ``at`` when it is drawn at ``angle``."""
+    off = (geom.get(model) or {}).get(pin)
+    if off is None:
+        return at
+    dx, dy = _rotate(off, angle)
+    return (at[0] - dx, at[1] - dy)
+
+
+def _pin_at(geom: dict, model: str, pin: str, origin: tuple, angle: float) -> tuple:
+    off = (geom.get(model) or {}).get(pin)
+    if off is None:
+        return origin
+    dx, dy = _rotate(off, angle)
+    return (origin[0] + dx, origin[1] + dy)
+
+
+def _rail_block(lay: dict, parts: dict, geom: dict) -> tuple:
+    """One section's rail along y = 0: (pos, angles, width, depth), origin at the left.
+
+    Node by node: the shunt chains hang in columns, each member's top pin a CHAIN_GAP under
+    the one above and the first on the rail line; then the spine part to the next node lies
+    on the rail with its left pin SPINE_LEAD past the last column. A switch is a two-port
+    box ADS draws its own way: it is placed by its path pins and never turned.
+    """
+    pos, angles = {}, {}
+    x, lowest = 0.0, 0.0
+    spine, nodes = lay["spine"], lay["nodes"]
+    for i, node in enumerate(nodes):
+        chains = lay["shunts"].get(node, [])
+        for j, chain in enumerate(chains):
+            cx, y_top = x + j * RAIL_PITCH, 0.0
+            for m in chain:
+                e = parts[m["name"]]
+                g = geom.get(e["model"]) or {}
+                angle = 0.0 if (e.get("kind") == "Switch" or len(g) != 2) else \
+                    _angle_for({"axis": "vertical", "bottom_pin": m["bottom_pin"]}, g)
+                origin = _anchor(geom, e["model"], m["top_pin"], (cx, y_top), angle)
+                pos[m["name"]], angles[m["name"]] = origin, angle
+                _, yb = _pin_at(geom, e["model"], m["bottom_pin"], origin, angle)
+                lowest = min(lowest, yb)
+                y_top = yb - CHAIN_GAP
+        if chains:
+            x += (len(chains) - 1) * RAIL_PITCH
+        if i < len(spine):
+            s = spine[i]
+            e = parts[s["name"]]
+            g = geom.get(e["model"]) or {}
+            x += SPINE_LEAD
+            angle = 0.0 if (e.get("kind") == "Switch" or len(g) != 2) else \
+                _angle_for({"axis": "horizontal", "left_pin": s["left_pin"]}, g)
+            origin = _anchor(geom, e["model"], s["left_pin"], (x, 0.0), angle)
+            pos[s["name"]], angles[s["name"]] = origin, angle
+            xr, _ = _pin_at(geom, e["model"], s["right_pin"], origin, angle)
+            # a part in parallel with this spine part shadows it, lying underneath
+            for p in lay["parallel"]:
+                if (p["left_net"], p["right_net"]) != (nodes[i], nodes[i + 1]):
+                    continue
+                pe = parts[p["name"]]
+                pg = geom.get(pe["model"]) or {}
+                left_pin = next((k for k, v in (pe.get("pins") or {}).items()
+                                 if v == p["left_net"]), "1")
+                pangle = 0.0 if len(pg) != 2 else \
+                    _angle_for({"axis": "horizontal", "left_pin": left_pin}, pg)
+                porigin = _anchor(geom, pe["model"], left_pin, (x, -PARALLEL_DROP), pangle)
+                pos[p["name"]], angles[p["name"]] = porigin, pangle
+                lowest = min(lowest, -PARALLEL_DROP - 0.5)
+            x = max(xr, x + 1.0) + NODE_GAP
+    return pos, angles, x, -lowest
+
+
+def _cluster_block(members: list, groups: dict, index: dict) -> tuple:
+    """The clusters of a section's remaining parts: (pos, width, depth), origin top-left.
+
+    One cluster per declared group, in the order the builder added them; a row for three
+    parts or fewer, a near-square block otherwise; CLUSTER_GAP between clusters and a new
+    row of them past MAX_ROW_W. The whitespace is between the groups, which is the thing
+    a uniform grid cannot express.
+    """
+    by_group: dict = {}
+    for n in members:
+        by_group.setdefault(groups.get(n, "ungrouped"), []).append(n)
+    blocks = sorted(by_group.items(), key=lambda kv: min(index[n] for n in kv[1]))
+    pos, x, y, row_h, width = {}, 0.0, 0.0, 0.0, 0.0
+    for _, names in blocks:
+        n = len(names)
+        cols = n if n <= 3 else math.ceil(math.sqrt(n))
+        rows = math.ceil(n / cols)
+        w, h = (cols - 1) * CLUSTER_PITCH + 1.0, (rows - 1) * CLUSTER_PITCH + 1.0
+        if x > 0 and x + w > MAX_ROW_W:
+            x, y, row_h = 0.0, y - row_h - BAND_GAP, 0.0
+        for i, name in enumerate(names):
+            pos[name] = (x + (i % cols) * CLUSTER_PITCH, y - (i // cols) * CLUSTER_PITCH)
+        x += w + CLUSTER_GAP
+        width = max(width, x - CLUSTER_GAP)
+        row_h = max(row_h, h)
+    return pos, width, -(y - row_h)
+
+
+def _arrange(names: list, sections: dict, order: list, row2: list, placed: list,
+             geom: dict, layout: dict, groups: dict, measure=None) -> tuple:
+    """Lay the sheet out one frame per section, the rail of each power section across the
+    top of its frame and its clusters beneath, the sections in two rows as _section_plan
+    puts them. Returns ({name: (x, y)}, [(title, x0, y0, x1, y1)], {name: angle}); the
+    angle is given for every part placed by its pins, and the caller leaves those alone.
+    """
+    parts = {e["name"]: e for e in placed}
+    index = {n: i for i, n in enumerate(names)}
+    by_sec: dict = {}
+    for n in names:
+        by_sec.setdefault(sections.get(n, "Unassigned"), []).append(n)
+    row2 = list(row2 or [])
+    first = [t for t in order if t in by_sec and t not in row2]
+    second = [t for t in row2 if t in by_sec]
+    second += [t for t in sorted(by_sec) if t not in first and t not in second]
+    pos, angles, frames = {}, {}, []
+    for titles, y_base in ((first, 0.0), (second, None)):
+        if y_base is None:
+            lowest = min((f[2] for f in frames), default=0.0)
+            y_base = lowest - TB_ROW_H * 2
+        x = 0.0
+        for title in titles:
+            members = by_sec[title]
+            lay = layout.get(title)
+            block, block_angles, w, depth = {}, {}, 0.0, 0.0
+            if lay:
+                block, block_angles, w, depth = _rail_block(lay, parts, geom)
+            rest = [n for n in members if n not in block]
+            if rest:
+                cpos, cw, cd = _cluster_block(rest, groups, index)
+                drop = depth + BAND_GAP if block else 0.0
+                for n, (cx, cy) in cpos.items():
+                    block[n] = (cx, cy - drop)
+                w, depth = max(w, cw), drop + cd
+            for n, (bx, by) in block.items():
+                pos[n] = (x + bx, y_base + by)
+            angles.update(block_angles)
+            width = max(w, measure(title)) if measure is not None else w
+            frames.append((title, x - SEC_PAD, y_base - depth - SEC_PAD,
+                           x + width + SEC_PAD, y_base + SEC_PAD))
+            x += width + 2 * SEC_PAD + SEC_GAP
+    return pos, frames, angles
+
+
+
 
 
 def _tb_section(name: str) -> str:
@@ -1329,18 +1515,34 @@ def transient(req: dict) -> dict:
             # one recognisable rather than merely different.
             sections = {n: _tb_section(n) for n in names}
             order = [t for _, t in TB_COLUMNS] + ["13. other"]
-        pos, frames = _section_plan(
-            names, sections, order,
-            measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT),
-            row2=req.get("section_row2") or [])
-        pos, aligned = _relax(pos, req["placed"], sections,
-                              req.get("roles"), req.get("repeats"))
+        measure = lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT)
+        layout, groups = req.get("layout") or {}, req.get("groups") or {}
+        if layout or groups:
+            # the builder said how the sheet is organised: rails, chains and clusters.
+            # Nothing is relaxed afterwards -- a slot swap would pull a part off its
+            # rail -- so the repeats match by construction and are only measured.
+            pos, frames, angles = _arrange(names, sections, order,
+                                           req.get("section_row2") or [], req["placed"],
+                                           geom, layout, groups, measure=measure)
+            by_section: dict = {}
+            for n in pos:
+                by_section.setdefault(sections.get(n, ""), []).append(n)
+            aligned = _alignment(pos, by_section, _twins(by_section, req.get("repeats")),
+                                 _role_fn(req.get("roles")))
+        else:
+            pos, frames = _section_plan(names, sections, order, measure=measure,
+                                        row2=req.get("section_row2") or [])
+            pos, aligned = _relax(pos, req["placed"], sections,
+                                  req.get("roles"), req.get("repeats"))
+            angles = {}
         headings = []
         placed_insts = {}
         for e in req["placed"]:
             lib, cell = e["model"].split(":", 1)
             x, y = pos[e["name"]]
-            angle = _angle_for(e.get("orient"), geom.get(e["model"]) or {})
+            angle = angles.get(e["name"])
+            if angle is None:
+                angle = _angle_for(e.get("orient"), geom.get(e["model"]) or {})
             inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (x, y),
                                        name=e["name"], angle=angle)
             for p, v in e["params"].items():

@@ -62,13 +62,23 @@ class Sheet:
         # section -> which repeated group it belongs to ("Phase 1" and "Phase 2" are both
         # "phase"), so the layout does not have to guess that from a trailing digit either
         self.repeat: dict[str, str] = {}
+        # part name -> the cluster it is drawn in. Declared by whoever built the part
+        # (adscot.declare, or the group= argument here), because the parts that work
+        # together have to sit together and nothing but the builder knows which those are.
+        self.group: dict[str, str] = {}
+        # section -> the parts that carry its current, in order. The rail of the drawing:
+        # these lie along one line, left to right, and everything else hangs from it or
+        # sits in a cluster below. Only the power sections have one.
+        self.spine: dict[str, list[str]] = {}
 
-    def add(self, section: str, *elements) -> None:
+    def add(self, section: str, *elements, group: str | None = None) -> None:
         for e in elements:
             if e.name in self.section:
                 raise ValueError(f"{e.name} added twice "
                                  f"({self.section[e.name]} and {section})")
             self.section[e.name] = section
+            if group:
+                self.group[e.name] = group
         self.circuit.add(*elements)
 
     def members(self, section: str) -> list[str]:
@@ -123,20 +133,30 @@ class SheetDesign:
     share_tau_s: float = 25e-6
 
 
-def _phase(k: int, d: SheetDesign) -> list:
-    """One phase. Both phases are this function, so they cannot drift apart."""
+def _phase(k: int, d: SheetDesign, groups: dict | None = None) -> tuple[list, list[str]]:
+    """One phase: its parts, and the names of the ones that carry the current, in order.
+    Both phases are this function, so they cannot drift apart."""
     q = str(k)
     sw, lx, gh, gl = f"sw{q}", f"lx{q}", f"gh{q}", f"gl{q}"
-    return [
+    bridge = [
         ck.Switch(f"SHS{q}", "vic", sw, gh, d.rds_hs_ohm, v_full=1.0, v_th=0.5),
         ck.Switch(f"SLS{q}", sw, "0", gl, d.rds_ls_ohm, v_full=1.0, v_th=0.5),
         ck.Diode(f"DLS{q}", "0", sw, "DBODY"), ck.Diode(f"DHS{q}", sw, "vic", "DBODY"),
         ck.C(f"CSW{q}", sw, "0", d.c_sw_f),
+    ]
+    coil = [
         ck.L(f"L{q}", sw, lx, d.l_h, ic_a=0.0),
         ck.R(f"RDCR{q}", lx, "vout", d.l_dcr_ohm),
-    ] + ac.dead_time(q, f"pwm{q}", f"ghl{q}", f"gll{q}", d.dead_s) \
-      + ac.gate_drive(f"DRVH{q}", f"ghl{q}", gh, d.edge_s) \
-      + ac.gate_drive(f"DRVL{q}", f"gll{q}", gl, d.edge_s)
+    ]
+    ac.declare(groups, f"half-bridge {q}", bridge)
+    ac.declare(groups, f"inductor {q}", coil)
+    parts = (bridge + coil
+             + ac.dead_time(q, f"pwm{q}", f"ghl{q}", f"gll{q}", d.dead_s, groups)
+             + ac.gate_drive(f"DRVH{q}", f"ghl{q}", gh, d.edge_s, groups=groups)
+             + ac.gate_drive(f"DRVL{q}", f"gll{q}", gl, d.edge_s, groups=groups))
+    # the current's path: in at the input rail, through the high side, the inductor and
+    # its DCR, out at the output. The low side hangs from the switch node to ground.
+    return parts, [f"SHS{q}", f"L{q}", f"RDCR{q}"]
 
 
 def build(d: SheetDesign, tstop_s: float) -> Sheet:
@@ -150,63 +170,74 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
     # The ESR terminates at ground, not the ESL -- see buck._banks for why that matters.
     sh.add("Input",
            ck.VDC("VIN", "src", "0", d.vin),
-           ck.R("RSRC", "src", "vin", 0.02),
+           ck.R("RSRC", "src", "vin", 0.02), group="source")
+    sh.add("Input",
            ck.C("CIN", "vin", "cina", cin_c, ic_v=d.vin),
            ck.L("LIN", "cina", "cinb", cin_esl),
-           ck.R("RIN", "cinb", "0", cin_esr),
+           ck.R("RIN", "cinb", "0", cin_esr), group="input bank")
+    sh.add("Input",
            ck.L("LHOT", "vin", "vh", d.l_hot_h),
            ck.R("RHOT", "vh", "vic", d.r_hot_ohm),
-           ck.C("CVIC", "vic", "0", d.c_vin_pin_f, ic_v=d.vin))
+           ck.C("CVIC", "vic", "0", d.c_vin_pin_f, ic_v=d.vin), group="hot loop")
+    sh.spine["Input"] = ["RSRC", "LHOT", "RHOT"]
 
     # Every phase is built by the same function, so the reference phase's parts line up
     # with each real phase's part for part, in order. That is where the roles come from:
     # no string surgery, and it is wrong only if _phase stops being one function, which
     # the check below would catch.
-    reference = _phase(ROLE_INDEX, d)
+    reference, _ = _phase(ROLE_INDEX, d)
     for k in range(1, d.phases + 1):
-        parts = _phase(k, d)
+        parts, spine = _phase(k, d, sh.group)
         if [type(e).__name__ for e in parts] != [type(e).__name__ for e in reference]:
             raise ValueError(f"phase {k} is not built like the reference phase: "
                              f"{len(parts)} parts against {len(reference)}")
         sh.add(f"Phase {k}", *parts)
         sh.repeat[f"Phase {k}"] = "phase"
+        sh.spine[f"Phase {k}"] = spine
         for e, ref in zip(parts, reference):
             sh.role[e.name] = ref.name
     sh.circuit.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
     # the model card is drawn as a part, so it needs a frame like everything else
     sh.section["DBODY"] = "Device models"
+    sh.group["DBODY"] = "models"
 
     sh.add("Output and Load",
            ck.C("COUT", "vout", "couta", cout_c, ic_v=0.0),
            ck.L("LOUT", "couta", "coutb", cout_esl),
-           ck.R("ROUT", "coutb", "0", cout_esr),
+           ck.R("ROUT", "coutb", "0", cout_esr), group="output bank")
+    sh.add("Output and Load",
            ck.R("ROUTP", "vout", "vop", d.r_out_path_ohm),
-           ck.L("LOUTP", "vop", "vload", d.l_out_path_h),
+           ck.L("LOUTP", "vop", "vload", d.l_out_path_h), group="output path")
+    sh.add("Output and Load",
            d.load.element("ILOAD", "vload", "lgnd"),
            ck.R("RGNDP", "lgnd", "lgp", d.r_gnd_path_ohm),
-           ck.L("LGNDP", "lgp", "0", d.l_gnd_path_h))
+           ck.L("LGNDP", "lgp", "0", d.l_gnd_path_h), group="load")
+    # the load and its ground return hang from the end of the output path, the way the
+    # output bank hangs from its start
+    sh.spine["Output and Load"] = ["ROUTP", "LOUTP"]
 
     trigger = "fire" if (d.phases > 1 and d.rotate) else "fire1"
     sh.add("Control", *ac.feedback("", "sw1", "vout", trigger, ac.LoopParams(
-        vref=d.vout, gain_ac=d.gain_ac, dead_s=d.dead_s, edge_s=d.edge_s)))
-    sh.add("Control", *ac.one_shot("1", "vic", "fire1", "pwm1", p))
+        vref=d.vout, gain_ac=d.gain_ac, dead_s=d.dead_s, edge_s=d.edge_s), sh.group))
+    sh.add("Control", *ac.one_shot("1", "vic", "fire1", "pwm1", p, sh.group))
     if d.phases > 1:
         if d.rotate:
             # Each pulse goes to the phase carrying less current, which is what a real
             # multiphase controller does and what a fixed delay cannot express.
             sh.add("Control", *ac.rotate("R", "fire", "lx1", "lx2", "fire1", "fire2",
-                                         tau_s=d.share_tau_s))
+                                         tau_s=d.share_tau_s, groups=sh.group))
         else:
             sh.add("Control",
                    ck.Delay("DPH", "fire1", "fire2",
                             d.interleave_s or 1 / (d.fsw * d.phases)),
-                   ck.R("RDPH", "fire2", "0", 50.0))
-        sh.add("Control", *ac.one_shot("2", "vic", "fire2", "pwm2", p))
+                   ck.R("RDPH", "fire2", "0", 50.0), group="interleave")
+        sh.add("Control", *ac.one_shot("2", "vic", "fire2", "pwm2", p, sh.group))
 
     # Auxiliary rails: behavioural sources, labelled as such rather than modelled.
     sh.add("Auxiliary Power",
-           ck.VDC("V5", "v5", "0", 5.0), ck.R("R5", "v5", "0", 1e3),
-           ck.VDC("V3P3", "v3p3", "0", 3.3), ck.R("R3P3", "v3p3", "0", 1e3))
+           ck.VDC("V5", "v5", "0", 5.0), ck.R("R5", "v5", "0", 1e3), group="5 V rail")
+    sh.add("Auxiliary Power",
+           ck.VDC("V3P3", "v3p3", "0", 3.3), ck.R("R3P3", "v3p3", "0", 1e3), group="3.3 V rail")
 
     sh.circuit.tran = ck.Tran(tstop_s / 20000, tstop_s, 1e-9, True, "gear", None, 1e-4)
     return sh
@@ -258,7 +289,8 @@ def _overlap(a, b, slack: float = 0.0) -> bool:
             and a[1] < b[3] - slack and b[1] < a[3] - slack)
 
 
-def readability(geometry: dict, sections: dict, intent: dict | None = None) -> dict:
+def readability(geometry: dict, sections: dict, intent: dict | None = None,
+                layout: dict | None = None, groups: dict | None = None) -> dict:
     """Check a drawn sheet against the complaint it exists to answer.
 
     "Parts are still isolated and text are stacked on top of each other" is a geometric
@@ -272,6 +304,11 @@ def readability(geometry: dict, sections: dict, intent: dict | None = None) -> d
     question is left out rather than answered with a default: these three checks all
     returned ``readable: True`` on a sheet that read as a parts bin, and silently widening
     their scope is how that happens again.
+
+    Given ``layout`` (``core.arrangement.plan`` over the same circuit) it also checks the
+    arrangement: every spine part on its rail in order, every shunt stacked upright under
+    its node, and no section still drawn as a uniform lattice -- read from the pins and
+    the part positions on the sheet, not from what the planner asked for.
     """
     parts = geometry.get("parts") or {}
     rects = [list(map(float, r)) for r in (geometry.get("rects") or [])]
@@ -312,4 +349,15 @@ def readability(geometry: dict, sections: dict, intent: dict | None = None) -> d
     if intent:
         out["parts_drawn_the_wrong_way"] = wrong_way
         out["readable"] = out["readable"] and not wrong_way
+    if layout:
+        from .arrangement import faults, spacing
+        off_rail = faults(geometry.get("pins") or {}, layout)
+        centres = {n: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                   for n, b in ((n, list(map(float, b))) for n, b in parts.items())}
+        lattice = spacing(centres, sections, groups or {}, layout)
+        out["parts_off_their_rail"] = off_rail
+        out["group_separation"] = lattice["group_separation"]
+        out["sections_still_a_lattice"] = lattice["sections_still_a_lattice"]
+        out["readable"] = (out["readable"] and not off_rail
+                           and not lattice["sections_still_a_lattice"])
     return out

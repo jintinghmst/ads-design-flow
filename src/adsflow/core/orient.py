@@ -81,18 +81,39 @@ def orient(pins: dict[str, str]) -> Orientation | None:
                        "carries current between two nodes: along the path it serves")
 
 
-def plan(placed: list[dict]) -> dict[str, Orientation]:
+def plan(placed: list[dict], layout: dict | None = None) -> dict[str, Orientation]:
     """The orientation of every part in a rendered circuit that has one.
 
     ``placed`` is what ``backend.ads.session.render`` produces: dicts carrying ``name``
     and ``pins``. Parts with no opinion are absent rather than present with a default, so
     a caller cannot mistake "nothing to say" for "leave it at zero".
+
+    Given ``layout`` (``core.arrangement.plan``), the parts the rail places are oriented
+    the way the rail idiom draws them, which the per-part rule cannot know: a bank's
+    capacitor-ESL-ESR chain stands upright as one stack although only its last part
+    touches ground, and a spine part lies along the rail whatever it is wired to. The
+    first arranged sheet drew six chain members upright and the per-part rule reported
+    them as wrong; the drawing was right and the rule was too narrow.
     """
     out = {}
     for e in placed:
         o = orient(e.get("pins") or {})
         if o is not None:
             out[e["name"]] = o
+    two_pin = {e["name"] for e in placed if len(e.get("pins") or {}) == 2}
+    for lay in (layout or {}).values():
+        for s in lay.get("spine", []):
+            if s["name"] in two_pin:
+                out[s["name"]] = Orientation(HORIZONTAL, None, "carries the rail's current: along it")
+        for p in lay.get("parallel", []):
+            if p["name"] in two_pin:
+                out[p["name"]] = Orientation(HORIZONTAL, None, "in parallel with a rail part: along it")
+        for chains in lay.get("shunts", {}).values():
+            for chain in chains:
+                for m in chain:
+                    if m["name"] in two_pin:
+                        out[m["name"]] = Orientation(VERTICAL, m["bottom_pin"],
+                                                     "on a path to ground: upright, ground end down")
     return out
 
 

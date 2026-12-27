@@ -46,6 +46,7 @@ circular. Both are worse than nothing, because they read like assurance.
 | Provenance | 14 values sourced, 12 assumed and each carrying a range |
 | Sheet / parts cross-check | compares the simulation sheet with the real parts, by construction |
 | Part orientation | `orient.violations` reads the drawn pins back and fails on the old all-at-angle-0 sheet |
+| Arrangement | `arrangement.faults` and `.spacing` read the drawn sheet back; both reject the grid it replaced |
 | BOM, report, people/machine split | generated, with gaps named rather than hidden |
 
 ### Built, not trustworthy
@@ -70,13 +71,56 @@ circular. Both are worse than nothing, because they read like assurance.
 
 The reference schematics supplied show what is missing, and it is specific.
 
-**1.1 Grouping with variable spacing.** The single biggest difference. In every reference
-a part sits beside the node it serves -- compensation at the compensation pin, input
-capacitors under the input node, the feedback divider between output and ground.
-Proximity carries meaning. A uniform grid carries none, and slot-swapping on one cannot
-create meaning because every slot is equidistant: it only reorders. Needs sub-circuit
-detection (a phase leg, a capacitor bank, an RC network), tight packing within a group,
-whitespace between groups.
+**1.1 Grouping with variable spacing. DONE for the power path; clusters for the rest.**
+The idiom was copied from `good2`, the TI PMP21872 -- a 1 V, 40 A two-phase buck, which is
+this converter: the current path is a rail running left to right, the series parts sit in
+it, the shunt parts hang below the node they are on, upright, side by side, down to a
+ground symbol, and the whitespace falls between the clusters.
+
+What is declared and what is derived. The builder declares each power section's SPINE
+(`Input`: RSRC, LHOT, RHOT; each phase: SHS, L, RDCR; `Output`: ROUTP, LOUTP) because it
+wrote those parts, and every helper in `adscot` declares the GROUP its parts belong to
+through a `groups=` argument -- 40 groups, none bigger than 6, carried rather than
+recovered, as sections, roles and repeats already were. `core/arrangement.py` derives the
+rest from the netlist: the nodes the spine passes through, the shunt chains under each
+node, the parts in parallel with a spine part. The half-bridge is never named: the low
+side, the switch-node capacitor and the body diode hang under `sw` and the other diode
+shadows the high side because that is what the wiring says. The worker turns the plan
+into coordinates (`_arrange`) and places those parts by their PINS, measuring each
+symbol's geometry so a chain stacks pin to pin; nothing is relaxed afterwards, because a
+slot swap would pull a part off its rail, so the two phases match by construction.
+
+Measured on the drawn sheet, read back from ADS: every spine part on its rail in order and
+every chain upright under its node (`arrangement.faults`: none); no section a lattice
+(`arrangement.spacing`: nearest part outside a group 2.17x further than inside it in the
+phases, 1.83x in Control, against 1.0x on the grid); phases 27 of 27 aligned; wire
+segments **238**, the fewest yet (242 on the grid, 250 with rotation); the final node
+voltage unchanged to twelve figures. Rendered, the current path can be read for the first
+time: in at the source, down through the bank, across the hot loop, through the high side,
+down through the low side, out through the inductor to the bank and the load.
+
+**What it does not do.** Control is 50 discrete logic parts standing in for what every
+reference draws as one controller IC. They are clustered by helper now -- the one-shot's
+gates, the ramp, the dead-time delays -- with whitespace between, and that is as far as
+placement can take them: no arrangement of comparators and summing resistors reads like
+`good2`'s U2. That is a modelling choice (PLAN 1.5, a sub-sheet or a symbol), not a
+placement problem.
+
+**Two checks had to be replaced on the way, both by the sheet they were built to pass.**
+The spacing check first measured nearest-neighbour spread and could not tell clusters
+drawn at one pitch from a lattice -- every nearest neighbour is at the same distance in
+both -- and it called the arranged Control section a lattice. It now measures the
+reference's sentence directly: how much further the nearest part outside a group is than
+the nearest inside. And the per-part orientation rule of 1.2 reported six parts of the
+first arranged sheet as drawn the wrong way: a bank's capacitor and ESL stand upright in
+the stack although only the ESR touches ground, which one part at a time cannot know. The
+intent is now layout-aware. In both cases the drawing was right and the check was narrow,
+which is a better failure than the reverse and still a failure.
+
+**Open.** A part's labels are not in its bounding box (measured: `inst.bbox` is the bare
+symbol), so `read_sheet` cannot see them and the pitches are conservative guesses, not
+measurements. Label stacking is unverified from this side until the API gives the label
+geometry.
 
 **1.2 Rotation. DONE.** `core/orient.py` decides, from what a part is wired to and nothing
 else, that a two-terminal part with one end on ground stands upright with the ground at the
@@ -168,11 +212,14 @@ revised. This is the loop the EEschematic paper calls Visual Chain-of-Thought, a
 what found both layout faults the geometric checks passed. Automate: render after every
 placement change, compare against the reference set, keep the rules that survive.
 
-**1.7 Turn the references into rules.** From `design/references/COMPARISON.md`: a part
-should be nearer the parts it shares a net with than the sheet average; a capacitor with
-one end on ground should be vertical; ground should be a symbol; an IC's control pins left
-and power pins right; whitespace between groups, not between parts. Each is mechanically
-checkable and each can fail.
+**1.7 Turn the references into rules. DONE, with one rule found not to discriminate.**
+From `design/references/COMPARISON.md`: a capacitor with one end on ground vertical
+(`orient.violations`); ground a symbol (`_draw_nets`); whitespace between groups
+(`arrangement.spacing`); a part beside the node it serves (`arrangement.faults`). The
+proximity rule -- a part nearer its net-mates than the sheet average -- was measured on
+the grid before any of this and 114 of 118 parts already satisfied it, so it cannot tell a
+parts bin from a schematic; it is a guard, not a goal. The IC pin rule has nothing to
+apply to while the controller is discrete logic.
 
 **Ceiling, stated plainly.** Symbol shapes belong to the ADS library and routing to its
 router. The achievable outcome is a competently arranged ADS schematic, not something that
