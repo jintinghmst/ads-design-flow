@@ -1030,6 +1030,107 @@ def _section_plan(names: list, sections: dict, order: list, measure=None,
     return pos, frames
 
 
+# A net joining more than this many parts is a rail, not a signal. Rails touch almost
+# everything, so letting them pull would drag the whole sheet into one ball and say
+# nothing about which parts belong together.
+RELAX_MAX_NET = 6
+
+
+def _neighbours(placed: list, max_net: int = RELAX_MAX_NET) -> dict:
+    """Which parts share a net with which, ignoring ground and the rails."""
+    nets: dict = {}
+    for e in placed:
+        for net in (e.get("pins") or {}).values():
+            if not net or net in GROUND_NETS:
+                continue
+            nets.setdefault(net, []).append(e["name"])
+    out: dict = {}
+    for members in nets.values():
+        if not (2 <= len(members) <= max_net):
+            continue
+        for a in members:
+            out.setdefault(a, set()).update(x for x in members if x != a)
+    return out
+
+
+def _relax(pos: dict, placed: list, sections: dict, rounds: int = 12) -> dict:
+    """Put each part near the parts it is wired to, without moving any part outside its
+    section or letting two parts collide.
+
+    Every good reference schematic does one thing the generated sheets did not: a part
+    sits beside the node it serves. The compensation network is drawn AT the compensation
+    pin; the input capacitors hang directly under the input node; the feedback divider
+    runs between the output and ground. Proximity carries meaning, so a reader can use it.
+
+    A grid in insertion order carries none, which is why the sheet read as a parts bin
+    however neatly it was framed. This keeps the grid SLOTS exactly as they were -- so
+    nothing can overlap and no frame changes size -- and only decides which part goes in
+    which slot, swapping any two in the same section whenever that shortens the wiring
+    between them. It is a greedy pass at an assignment problem, not an optimum, and it
+    stops when a full round finds no improving swap.
+    """
+    nbrs = _neighbours(placed)
+    if not nbrs:
+        return pos
+    pos = dict(pos)
+    by_section: dict = {}
+    for name in pos:
+        by_section.setdefault(sections.get(name, ""), []).append(name)
+
+    def cost(name, at=None):
+        x, y = at or pos[name]
+        total = 0.0
+        for other in nbrs.get(name, ()):
+            if other not in pos:
+                continue
+            ox, oy = pos[other]
+            total += abs(x - ox) + abs(y - oy)       # manhattan: wires run orthogonally
+        return total
+
+    # Sections that are the same circuit must be drawn the same way. Every reference
+    # draws repeated phases identically, and the first pass at this broke that: the two
+    # phase legs came out in different slot orders because each was optimised alone, so
+    # the one thing a reader could previously tell at a glance -- that these are two
+    # copies of one circuit -- was lost in exchange for shorter wire.
+    twins = {}
+    for sec, members in by_section.items():
+        base = re.sub(r"\d+$", "", sec).strip()
+        if base != sec.strip():
+            twins.setdefault(base, []).append(sec)
+    mirrored = {b: sorted(v) for b, v in twins.items() if len(v) > 1}
+
+    for _ in range(rounds):
+        improved = False
+        for members in by_section.values():
+            for i in range(len(members)):
+                for j in range(i + 1, len(members)):
+                    a, b = members[i], members[j]
+                    if a not in nbrs and b not in nbrs:
+                        continue
+                    pa, pb = pos[a], pos[b]
+                    before = cost(a) + cost(b)
+                    after = cost(a, pb) + cost(b, pa)
+                    if after < before - 1e-9:
+                        pos[a], pos[b] = pb, pa
+                        improved = True
+        if not improved:
+            break
+
+    # and then force the repeats to match the first of their kind, part for part
+    for group in mirrored.values():
+        lead, rest = group[0], group[1:]
+        order = sorted(by_section[lead], key=lambda n: (-pos[n][1], pos[n][0]))
+        rank = {re.sub(r"\d+$", "", n): i for i, n in enumerate(order)}
+        for sec in rest:
+            slots = sorted((pos[n] for n in by_section[sec]),
+                           key=lambda q: (-q[1], q[0]))
+            members = by_section[sec]
+            keyed = sorted(members, key=lambda n: rank.get(re.sub(r"\d+$", "", n), 1e9))
+            for name, slot in zip(keyed, slots):
+                pos[name] = slot
+    return pos
+
+
 def _tb_section(name: str) -> str:
     """Which functional column a testbench part belongs to."""
     for pattern, title in TB_COLUMNS:
@@ -1093,6 +1194,7 @@ def transient(req: dict) -> dict:
             names, sections, order,
             measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT),
             row2=req.get("section_row2") or [])
+        pos = _relax(pos, req["placed"], sections)
         headings = []
         placed_insts = {}
         for e in req["placed"]:
