@@ -28,6 +28,20 @@ def test_the_gate_driver_is_one_cell_placed_once_per_phase():
     assert all(c.role == "DRV" for c in drv.copies)
 
 
+def test_the_controller_is_one_cell_placed_once_with_the_crossing_nets_as_pins():
+    """The 50 parts every reference draws as one IC, drawn as one. The port list is
+    declared and then checked against what actually crosses, in both the fixed-delay and
+    the rotating configurations, which cross different nets."""
+    sh = _sheet()
+    ctl = sh.sub["controller"]
+    assert ctl.ports == ["vic", "sw1", "vout", "pwm1", "pwm2"]
+    assert len(ctl.parts) == 50 and [c.instance for c in ctl.copies] == ["CTRL"]
+    assert ctl.copies[0].map == {p: p for p in ctl.ports}
+    assert sum(1 for v in sh.hidden.values() if v == "CTRL") == 50
+    rotating = ss.build(ss.SheetDesign(rotate=True), 1200e-6)
+    assert rotating.sub["controller"].ports[-2:] == ["lx1", "lx2"]
+
+
 def test_the_reference_copy_is_the_cell_with_no_index_anywhere():
     """Built with an empty phase index, the reference's part names are the roles and its
     nets are the port names -- there is no mapping table to get wrong."""
@@ -48,11 +62,12 @@ def test_hidden_parts_stay_in_the_circuit_and_their_section():
     """The hierarchy is how the sheet is drawn, not what is simulated: the flat circuit
     keeps every copy's parts, so nothing downstream of it changes."""
     sh = _sheet()
-    assert len(sh.hidden) == 40
-    assert set(sh.hidden.values()) == {"DRV1", "DRV2"}
+    assert len(sh.hidden) == 90
+    assert set(sh.hidden.values()) == {"DRV1", "DRV2", "CTRL"}
     elements = {e.name for e in sh.circuit.elements}
     assert set(sh.hidden) <= elements and len(elements) == 124     # DBODY is a model card, not an element
-    assert all(sh.section[n] == f"Phase {sh.hidden[n][-1]}" for n in sh.hidden)
+    assert all(sh.section[n] == f"Phase {sh.hidden[n][-1]}"
+               for n in sh.hidden if sh.hidden[n] != "CTRL")
     assert "RGH1A" in sh.hidden and "SHS1" not in sh.hidden and "CSW1" not in sh.hidden
 
 
@@ -102,7 +117,7 @@ def test_the_sheet_above_shows_one_instance_per_copy_and_none_of_their_parts():
     cells, top, sections, groups, roles = subcells(
         sh.circuit, placed, list(sh.sub.values()), sh.hidden, "buck_lib",
         "buck_adsflow_simsheet", sh.section, sh.group, sh.role)
-    assert len(placed) == 125 and len(top) == 87
+    assert len(placed) == 125 and len(top) == 38                 # 125 - 40 - 50 + 2 + 1
     names = {e["name"] for e in top}
     assert not names & set(sh.hidden)
     drv1 = next(e for e in top if e["name"] == "DRV1")
@@ -111,7 +126,9 @@ def test_the_sheet_above_shows_one_instance_per_copy_and_none_of_their_parts():
     assert sections["DRV1"] == "Phase 1" and sections["DRV2"] == "Phase 2"
     assert groups["DRV1"] == "driver 1" and roles["DRV1"] == roles["DRV2"] == "DRV"
     assert not set(sh.hidden) & set(sections)
-    (cell,) = cells
+    cell, ctl = cells
+    assert ctl["cell"] == "buck_adsflow_simsheet_controller" and len(ctl["placed"]) == 50
+    assert sections["CTRL"] == "Control" and groups["CTRL"] == "controller"
     assert cell["cell"] == "buck_adsflow_simsheet_driver" and cell["ports"] == ["pwm", "gh", "gl"]
     assert len(cell["placed"]) == 20 and set(cell["groups"]) == {e["name"] for e in cell["placed"]}
     assert all(s == "driver" for s in cell["sections"].values())

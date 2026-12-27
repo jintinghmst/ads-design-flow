@@ -305,8 +305,9 @@ def test_the_driver_is_drawn_once_and_instantiated_per_phase(tmp_path):
     b = open_backend(_project(tmp_path))
     rep = sheetreview.review(b, ss.SheetDesign(), tmp_path / "review")
     assert rep["verdict"] == "readable", rep["verdict"]
-    assert rep["parts"] == 87, rep["parts"]                    # 125 parts, 40 of them in 2 instances
-    assert rep["subsheets"]["driver"]["readable"], rep["subsheets"]["driver"]["verdict"]
+    assert rep["parts"] == 38, rep["parts"]        # 125 parts: 40 in 2 driver instances, 50 in 1 controller
+    for cell in ("driver", "controller"):
+        assert rep["subsheets"][cell]["readable"], rep["subsheets"][cell]["verdict"]
     sh = ss.build(ss.SheetDesign(), 2e-6)
     kw = dict(sections=sh.section, section_order=ss.SECTION_ORDER, section_row2=ss.SECTION_ROW2,
               roles=sh.role, repeats=sh.repeat, groups=sh.group, spine=sh.spine)
@@ -315,5 +316,7 @@ def test_the_driver_is_drawn_once_and_instantiated_per_phase(tmp_path):
     netlist = Path(b.last_run["netlist"]).read_text(encoding="utf-8", errors="replace")
     assert "define buck_adsflow_simsheet_driver" in netlist
     assert netlist.count("buck_adsflow_simsheet_driver:DRV") == 2
+    assert "define buck_adsflow_simsheet_controller" in netlist
+    assert netlist.count("buck_adsflow_simsheet_controller:CTRL") == 1
     flat = b.transient(sh.circuit, tmp_path / "flat", bench="simsheet", **kw)
     assert float(hier["vout"][-1]) == pytest.approx(float(flat["vout"][-1]), rel=1e-9)

@@ -338,6 +338,24 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
                    ck.R("RDPH", "fire2", "0", 50.0), group="interleave")
         sh.add("Control", *ac.one_shot("2", "vic", "fire2", "pwm2", p, sh.group))
 
+    # The controller is what every reference draws as one IC, and it is drawn as one
+    # cell with the nets that cross its boundary as pins. Placed once, so its parts are
+    # their own reference and the port map is the identity; the cell is the Control
+    # section moved one level down, and the sheet above keeps one symbol of it.
+    members = sh.members("Control")
+    inside = set(members)
+    ports = ["vic", "sw1", "vout"] + [f"pwm{k}" for k in range(1, d.phases + 1)]
+    if d.phases > 1 and d.rotate:
+        ports += ["lx1", "lx2"]                  # the rotation senses both phase currents
+    sh.declare_sub(SubSheet(
+        "controller",
+        f"CONSTANT-ON-TIME CONTROLLER ({LABEL}): ripple-injected feedback, a trimming "
+        "integrator, one one-shot per phase, interleaved by a fixed delay. One cell, placed "
+        "once on the sheet above; every reference draws this as one IC.",
+        [e for e in sh.circuit.elements if e.name in inside], ports,
+        {n: sh.group[n] for n in members}))
+    sh.place_sub("controller", "CTRL", "Control", members, group="controller", role="CTRL")
+
     # Auxiliary rails: behavioural sources, labelled as such rather than modelled.
     sh.add("Auxiliary Power",
            ck.VDC("V5", "v5", "0", 5.0), ck.R("R5", "v5", "0", 1e3), group="5 V rail")

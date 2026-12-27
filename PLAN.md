@@ -231,9 +231,30 @@ instances stood a unit outside their frames because `inst.bbox` is a generated s
 BODY and its leads reach a unit past it -- the clusters now size every slot from the box
 and the pins together, which is also what lets a 5-pin controller symbol sit in a frame.
 
-**Next: the controller as one cell**, ports `vic`, `sw1`, `vout`, `pwm1`, `pwm2` (and the
-two `lx` nets when rotation is on). That takes the sheet above to 38 parts, which is the
-scale of `good2`'s main sheet.
+**And the controller is done.** One cell, placed once, ports `vic`, `sw1`, `vout`, `pwm1`,
+`pwm2` (and the two `lx` nets when rotation is on, which `check_subs` confirms cross).
+Measured on ADS 2026: the sheet above is **38 parts** -- `good2`'s scale -- readable, both
+legs 8 of 8; wire segments 72, and the nets labelled rather than wired **3**, against 30 on
+the flat sheet; the netlist defines both cells; the output voltage equals the flat
+drawing's to one part in 10^9. The controller cell: 50 parts in 13 clusters, readable,
+group separation 2.19x; the driver cell 2.63x. The Control frame on the sheet above holds
+one symbol, labelled generic COT controller and not the MP2888A, which is what every
+reference draws there.
+
+One more thing the review caught. The geometry probe measures symbols in a scratch cell in
+the machinery workspace, where the project's own library -- the one generated symbols live
+in -- was not registered, so every generated symbol silently got no geometry and the
+controller's instance was slotted as a unit part. The driver's had been doing the same
+within the frame check's slack. The probe now registers the project library there. A check
+that passes by slack is the quiet kind, and it took a second, larger instance to make it
+loud.
+
+**What hierarchy does not fix.** The cells' insides are still discrete logic drawn as
+clusters: opening the controller shows 50 comparators and resistors as before, on their own
+sheet. And every reader of the deliverable schematic (`read_schematic`, `designnet.load`,
+`pin_positions`) still reads one design; hierarchy is used only on the simulation sheet,
+which nothing reads back but the review. If the deliverable schematic ever goes
+hierarchical, those readers descend or they lie.
 
 **1.6 The render-and-critique loop. DONE.** `core/sheetreview.review` is the loop as one
 call: draw the sheet without simulating it (a `draw_only` path in the worker: seconds, where

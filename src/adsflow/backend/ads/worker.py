@@ -444,8 +444,16 @@ def _pin_geometry(req: dict, models: list) -> dict:
         scratch["workspace"] = probe["workspace"]
     if probe.get("library"):
         scratch["library"] = probe["library"]
-    _workspace(scratch)
-    _library(scratch, de.active_workspace())
+    ws = _workspace(scratch)
+    _library(scratch, ws)
+    # The symbols this project generates -- a cell's instance on the sheet above -- live
+    # in the project's own library, which the scratch workspace does not know until it is
+    # registered there. Unregistered, add_instance failed for every generated symbol and
+    # the "continue" below gave them no geometry at all, silently: the controller's
+    # instance was then placed in a slot sized for a unit part and stood out of its frame,
+    # and the driver's had been doing the same within the check's slack.
+    if req["library"] != scratch["library"]:
+        _library(req, ws)
     design = _design(scratch, "schematic", REPLACE, create=True)
     out: dict = {}
     boxes: dict = {}
