@@ -14,6 +14,14 @@ from adsflow.core import circuit as ck_mod
 from adsflow.core.circuit import SimulationUnavailable
 
 
+def _conductance(equation: str):
+    """Evaluate a rendered switch equation as G(Vgate), with _v1 = 1 V across it."""
+    def g(vgate: float) -> float:
+        return eval(equation.replace("_v1", "1.0").replace("_v2", repr(float(vgate))),  # noqa: S307
+                    {"min": min, "max": max, "exp": math.exp})
+    return g
+
+
 def _tb():
     return bk.BuckTestbench(24, 5, 1, 400e3, 22e-6, 0.096, [bk.CapBank(16e-6, 2, 0.002)], [bk.CapBank(4.5e-6, 2, 0.003)],
                             0.1, 0.06)
@@ -32,11 +40,24 @@ def test_the_buck_testbench_renders_to_ads_components():
     assert by["RLOAD"]["params"] == {"R": "5 Ohm"} and by["RLOAD"]["pins"] == {"1": "vload", "2": "lgnd"}
     assert by["VGH"]["model"] == "ads_sources:VtPulse" and by["VGH"]["params"]["Period"] == "2.5e-06 s"
     assert by["SHS"]["pins"] == {"1": "vic", "2": "sw", "3": "gh", "4": "0"}
-    # ADS holds an SDD's port equations in one repeated parameter, as [port, weight, equation]
-    # the gate threshold defaults to zero, so this is the same straight ramp from zero volts
-    # it always was; a controller-driven switch sets v_th and the subtraction starts to bite
-    assert by["SHS"]["params"]["SDD"] == [["1", "0", "_v1*(1e-06 + min(max((_v2-0)/5, 0), 1)/0.1)"],
-                                          ["2", "0", "_v2/1e9"]]
+    # ADS holds an SDD's port equations in one repeated parameter, as [port, weight, equation].
+    # The equation is checked by evaluating it rather than by matching its text: what has to
+    # hold is the shape, and a string comparison fails on a reordered term while saying
+    # nothing about whether the switch still conducts.
+    sdd = by["SHS"]["params"]["SDD"]
+    assert sdd[1] == ["2", "0", "_v2/1e9"]
+    g = _conductance(sdd[0][2])
+    assert g(0.0) == pytest.approx(1e-6, rel=1e-9), "off conductance moved"
+    assert 1 / g(5.0) == pytest.approx(0.1, rel=1e-6), "on resistance moved"
+    # monotonic, and C1: the derivative vanishes at both ends of the gate swing, so there is
+    # no kink where the control clamps. A linear ramp between the same endpoints leaves two,
+    # and at the datasheet's 3.94 ns edge the solver dies on them -- earlier, not later, when
+    # the time step is refined, which is how a model defect tells itself apart from an
+    # under-resolved one.
+    h = 1e-6
+    assert all(g(v) <= g(v + h) for v in (0.0, 0.5, 1.0, 2.5, 4.0, 4.9))
+    assert abs(g(0 + h) - g(0)) / h < 1e-3, "conductance has a kink at the off end"
+    assert abs(g(5.0) - g(5.0 - h)) / h < 1e-3 * g(5.0), "conductance has a kink at the on end"
     assert by["DBODY"]["model"] == "ads_rflib:Diode_Model" and by["DLS"]["params"] == {"Model": "DBODY"}
     # UseInitCond and IntegMethod have to be emitted, not just carried in ck.Tran: without
     # them ADS silently ignores every InitCond on a C or an L and solves its own DC point

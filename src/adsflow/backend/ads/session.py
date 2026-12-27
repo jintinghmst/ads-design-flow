@@ -13,6 +13,7 @@ OpenAccess view folders), so the stage gates work on any machine, with or withou
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from dataclasses import asdict
@@ -329,9 +330,33 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
                 {"equation": [["1", "0", e.eq1], ["2", "0", e.eq2]]})
         elif isinstance(e, ck.Switch):
             # I[1,0]: the current through the switch; I[2,0]: the control port, left all but open
+            #
+            # The conductance is interpolated in the LOG, on a smoothstep, not linearly on a
+            # clamp. Both parts of that matter once the gate edge is the datasheet's 3.94 ns
+            # rather than a round 10 ns:
+            #
+            # Linear-in-gate-voltage conductance crosses g_off..1/r_on -- eight and a half
+            # decades -- proportionally to _v2, so almost the whole swing sits in the last
+            # few percent of the edge. Turning off into an inductor holding 15 A, the switch
+            # carries I/G: a tenth of a siemens is already 150 V, a hundredth 1500 V, and
+            # that is the kilovolt the step controller was chasing when it gave up with
+            # "internal timestep 6.4e-22 too small". Resolving the edge harder made it worse,
+            # not better (it failed in cycle 2 instead of at 184 us) because a finer step
+            # lands IN the stiff region instead of across it -- the signature of a model
+            # defect rather than an under-resolved one.
+            #
+            # In the log, d(ln G)/dv is constant: every step sees the same RELATIVE change,
+            # which is the condition Newton likes. min/max still bound the control, but
+            # smoothstep's derivative vanishes at both ends, so the two kinks the clamp used
+            # to introduce are gone and the current is C1 continuous across the whole edge.
+            # A real MOSFET's channel is exponential in Vgs below threshold anyway, so this
+            # is the less artificial of the two shapes as well as the better conditioned one.
             span = max(e.v_full - e.v_th, 1e-12)
-            eq = (f"_v1*({e.g_off:g} + "
-                  f"min(max((_v2-{e.v_th:g})/{span:g}, 0), 1)/{e.r_on:.9g})")
+            g_on = 1.0 / e.r_on
+            decades = math.log(max(g_on / e.g_off, 1.0 + 1e-12))
+            x = f"min(max((_v2-{e.v_th:g})/{span:g}, 0), 1)"
+            s = f"({x}*{x}*(3-2*{x}))"
+            eq = f"_v1*{e.g_off:g}*exp({decades:.9g}*{s})"
             put("Switch", e.name, {"1": e.n1, "2": e.n2, "3": e.ctrl, "4": "0"},
                 {"equation": [["1", "0", eq], ["2", "0", "_v2/1e9"]]})
         else:
