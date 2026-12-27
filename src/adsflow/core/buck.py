@@ -278,7 +278,15 @@ class BuckTestbench:
                 ck.L("LGNDP", "lgp", "0", self.l_gnd_path_h) if self.l_gnd_path_h > 0
                 else ck.VDC("VGNDP", "lgp", "0", 0.0))
         method, order, reltol = solver
-        cir.tran = ck.Tran(t / 400, tstop, self.tmax_s, True, method, order, reltol)
+        # A circuit has timescales, and the solver has to be told about the shortest one it
+        # must resolve. The gate edge is it: cross one in a single step and the switch goes
+        # from fully off to fully on discontinuously, which is not a hard problem for the
+        # solver, it is an impossible one. That is exactly what happened when the edge was
+        # corrected from an unsourced 10 ns to the datasheet's 3.94 ns against a 6.25 ns
+        # step -- every switched check in the suite failed at once. Nothing had enforced
+        # the relationship before; the wrong input had merely kept it satisfied by accident.
+        tmax = min(self.tmax_s or t / 400, self.edge_s / 3)
+        cir.tran = ck.Tran(t / 400, tstop, tmax, True, method, order, reltol)
         cir.check()
         return cir
 

@@ -43,7 +43,12 @@ def test_the_buck_testbench_renders_to_ads_components():
     # instead, and every entry in buck.SOLVER_LADDER renders to the same simulation.
     # IntegMethod is an INT-valued form (0 trapezoidal, 1 Gear), not a label.
     assert tran == {"name": "Tran1", "model": "ads_simulation:Tran",
-                    "params": {"StopTime": "0.001 s", "MaxTimeStep": "6.25e-09 s",
+                    # the step is the gate edge over three, not the period over 400: a
+                    # solver handed a step longer than the edge sees the switch change
+                    # state discontinuously, which is not a hard problem but an
+                    # impossible one, and every switched check in the suite failed at
+                    # once the first time the edge was corrected to its datasheet value
+                    "params": {"StopTime": "0.001 s", "MaxTimeStep": "1.66666667e-09 s",
                                "UseInitCond": "yes", "IntegMethod": "1"}}
     assert components.unverified() == []        # every row settled on ADS 2026 (build 630)
 

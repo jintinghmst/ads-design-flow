@@ -402,6 +402,20 @@ class Context:
         """What one inductor and one power stage carry: the load divided between the legs."""
         return val(self.op["iout_max"]) / self.phases
 
+    def edge_time(self) -> float:
+        """Gate transition time, preferring the figure the datasheet actually gives.
+
+        ``ic.t_edge`` carries no source in this design, while ``t_rise`` and ``t_fall``
+        are read from TDA21472 p.10. Switching loss scales with this, so running the
+        verification on the unsourced number while the simulation sheet uses the sourced
+        one meant the two disagreed about the same converter by a factor of two and a half.
+        """
+        rise, fall = self.p("ic", "t_rise"), self.p("ic", "t_fall")
+        have = [val(x) for x in (rise, fall) if x is not None and val(x)]
+        if have:
+            return sum(have) / len(have)
+        return val(self.pd("ic", "t_edge", "switching edge"))
+
     def testbench(self, vin: float, iout: float) -> bk.BuckTestbench:
         need(**{"ic.rds_hs": self.p("ic", "rds_hs"), "ic.rds_ls": self.p("ic", "rds_ls")})
         tb = bk.BuckTestbench(
@@ -409,12 +423,16 @@ class Context:
             l_dcr_ohm=val(self.pd("inductor", "dcr", "inductor DCR")), cout=self.banks("cout", self.vout_set),
             cin=self.banks("cin", vin), rds_hs_ohm=val(self.p("ic", "rds_hs")), rds_ls_ohm=val(self.p("ic", "rds_ls")),
             source_r_ohm=val(self.pd("source", "r", "source R")), source_l_h=val(self.pd("source", "l", "source L")),
-            # the testbench ramps each gate's conductance over edge_s on the way up and again on
-            # the way down, so the two switches overlap (modelled shoot-through) unless the gap
-            # between gate pulses is at least 2 edges: the datasheet's dead time is added to that
-            dead_time_s=2 * val(self.pd("ic", "t_edge", "switching edge")) + val(self.pd("ic", "t_dead", "dead time")),
+            # Dead time is passed as the part's own figure, not padded. The testbench used
+            # to time the low side from the end of the high side's flat top, so the gates
+            # overlapped for the whole of the high side's fall and two edges had to be
+            # added here to keep them apart. buck.circuit now separates CONDUCTION
+            # intervals, so that padding is double counting: it was making the effective
+            # dead time 2*t_edge + t_dead -- 35 ns where 15 was intended -- and charging
+            # the difference to the body diodes on every edge.
+            dead_time_s=val(self.pd("ic", "t_dead", "dead time")),
             c_sw_f=val(self.pd("ic", "c_sw", "switch-node C")),
-            edge_s=val(self.pd("ic", "t_edge", "switching edge")), cycles=self.s.tran_cycles,
+            edge_s=self.edge_time(), cycles=self.s.tran_cycles,
             measure_cycles=self.s.tran_measure_cycles,
             # the converter's phase count: iout is the total, each leg carries iout/phases
             phases=int(val(self.pd("design", "phases", "phase count"))))
