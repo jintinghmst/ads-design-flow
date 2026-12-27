@@ -153,7 +153,11 @@ class FakeBackend:
         return board | {"fingerprint": self.board_fingerprint()}
 
     # ── simulation ──
-    def transient(self, circuit, out_dir: Path, bench: str = "") -> dict:
+    def transient(self, circuit, out_dir: Path, bench: str = "", **drawing) -> dict:
+        """``drawing`` is the sheet-layout detail the ADS backend takes (sections, roles,
+        repeats, notes). It is accepted and ignored so a caller that asks this backend to
+        simulate gets the refusal it should get, rather than a TypeError about an argument
+        that was never the problem."""
         from ..core.circuit import SimulationUnavailable
         circuit.check()
         raise SimulationUnavailable("the fake backend does not simulate: Keysight ADS Transient is needed")

@@ -126,10 +126,37 @@ to be a pure annotation, "power rails point up" is a KiCad convention that does 
 transfer, and chasing it would mean generating a fake one-pin symbol and hoping the
 netlister ignores it.
 
-**1.4 Repeated sections drawn identically.** Half-done. The current rule strips a trailing
-phase digit, so `RM1A` and `RGH1A` -- digit in the middle -- still land differently: 15 of
-32 phase parts mismatch. Needs the phase index to be carried explicitly by the builder
-rather than recovered from the name.
+**1.4 Repeated sections drawn identically. DONE.** The phase index is now carried by the
+builder. `simsheet.build` builds a reference phase through the same `_phase()` function
+with a canonical index and zips it positionally against each real phase, so `RGH1A` and
+`RGH2A` both carry the role `RGH0A` by construction -- no string surgery, and wrong only
+if `_phase` stops being one function, which a structural check now raises on. Sections
+declare their repeat group the same way, instead of it being read off a trailing digit.
+
+Measured on the drawn sheet, trailing-digit rule against roles: parts landing in their
+counterpart's place **4 of 27 -> 27 of 27**, and the two legs are identical rather than
+merely similar. Rendered, the two frames now read as two copies of one circuit, which is
+the more visible of the two Phase 1 gains so far.
+
+The plan said "15 of 32 phase parts mismatch". The sheet has 27 parts per phase, of which
+6 were mis-keyed -- every `RGH*`/`RGL*` dead-time gate part. The 6 matter far more than
+their number suggests: an unkeyed part sorts to the end of the ranking and shifts every
+slot after it, so 6 bad keys displaced 23 parts.
+
+**The report for this had to be replaced.** The first version counted parts whose key was
+recognised and said 21 of 27 about a sheet where only 4 of 27 had landed in the right
+place. It now measures where each part ended up against where its counterpart sits, and
+agrees with an independent check that reads the positions back off the drawing. A check
+that grades the generator's intent rather than its output is the circular kind this plan
+opens by warning about, and it got written here anyway.
+
+**Also fixed: a feature that had never reached a sheet.** No caller passed `section_row2`,
+so the two-row layout of `f4bdb54` -- power path across the top, control and housekeeping
+beneath -- existed in the worker and the session and applied to nothing. `f4bdb54`'s own
+message records catching this exact failure once ("the function grew an argument nobody
+passed, so the feature was half-built and looked finished"); it was fixed in the planner
+and never at the call site. `simcases.run_case` now passes the second row, the roles and
+the repeats, and a test asserts the call site keeps doing so.
 
 **1.5 Hierarchy.** 144 parts on one flat sheet may be past what any placement can rescue.
 Sub-sheets per section with a top-level block diagram. This is a judgement call about the

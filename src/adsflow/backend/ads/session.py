@@ -72,6 +72,7 @@ class AdsBackend:
 
     def __init__(self, project: Path):
         self.project = Path(project)
+        self.last_sheet: dict = {}        # the last drawn sheet's repeat-alignment report
         cfg = config(project)
         missing = [k for k in ("workspace", "library", "cell") if not cfg.get(k)]
         if missing:
@@ -260,7 +261,8 @@ class AdsBackend:
     def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "",
                   sections: dict | None = None, section_order: list | None = None,
                   note: list | None = None, purpose: str | None = None,
-                  section_row2: list | None = None) -> dict:
+                  section_row2: list | None = None, roles: dict | None = None,
+                  repeats: dict | None = None) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
@@ -273,9 +275,14 @@ class AdsBackend:
                                     workspace=str(self._workspace_for(lib)), probe=self._probe(),
                                     sections=sections or {}, section_order=section_order or [],
                                     section_row2=section_row2 or [],
+                                    roles=roles or {}, repeats=repeats or {},
                                     note=note or [],
                                     purpose=purpose or self.PURPOSE.get(bench, ""),
                                     out_dir=str(Path(out_dir) / sub)))
+        # How the drawing went, kept beside the run rather than mixed into it: the result
+        # of transient() is node arrays keyed by net name, and a report smuggled in there
+        # would be indistinguishable from a net called "aligned".
+        self.last_sheet = res.get("aligned") or {}
         import numpy as np
         data = dict(np.load(res["npz"]))
         # ADS names a node column after its wire label ("VOUT"), a device column after the device

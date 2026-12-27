@@ -1146,7 +1146,8 @@ def _neighbours(placed: list, max_net: int = RELAX_MAX_NET) -> dict:
     return out
 
 
-def _relax(pos: dict, placed: list, sections: dict, rounds: int = 12) -> dict:
+def _relax(pos: dict, placed: list, sections: dict, roles: dict | None = None,
+           repeats: dict | None = None, rounds: int = 12) -> tuple:
     """Put each part near the parts it is wired to, without moving any part outside its
     section or letting two parts collide.
 
@@ -1162,9 +1163,10 @@ def _relax(pos: dict, placed: list, sections: dict, rounds: int = 12) -> dict:
     between them. It is a greedy pass at an assignment problem, not an optimum, and it
     stops when a full round finds no improving swap.
     """
+    roles = roles or {}
     nbrs = _neighbours(placed)
     if not nbrs:
-        return pos
+        return pos, {"repeat_groups": 0, "repeat_parts_aligned": 0, "repeat_parts_unaligned": []}
     pos = dict(pos)
     by_section: dict = {}
     for name in pos:
@@ -1185,12 +1187,34 @@ def _relax(pos: dict, placed: list, sections: dict, rounds: int = 12) -> dict:
     # phase legs came out in different slot orders because each was optimised alone, so
     # the one thing a reader could previously tell at a glance -- that these are two
     # copies of one circuit -- was lost in exchange for shorter wire.
-    twins = {}
-    for sec, members in by_section.items():
-        base = re.sub(r"\d+$", "", sec).strip()
-        if base != sec.strip():
-            twins.setdefault(base, []).append(sec)
+    # Which sections are copies of one circuit, and which part of that circuit each part
+    # is, both come from the builder when it says so. The trailing-digit rules below are
+    # the fallback for a caller that records neither, and they are only half right: a
+    # section called "Phase 2" does end in its index, but a part called RGH2A carries it
+    # in the middle, and stripping a trailing digit leaves RGH1A and RGH2A as different
+    # parts that then land in different slots.
+    twins: dict = {}
+    if repeats:
+        for sec in by_section:
+            if repeats.get(sec):
+                twins.setdefault(repeats[sec], []).append(sec)
+    else:
+        for sec, members in by_section.items():
+            base = re.sub(r"\d+$", "", sec).strip()
+            if base != sec.strip():
+                twins.setdefault(base, []).append(sec)
     mirrored = {b: sorted(v) for b, v in twins.items() if len(v) > 1}
+
+    def role_of(name: str):
+        """What this part is within its repeated section, or None if nobody knows.
+
+        None is returned rather than a guess when the builder supplied roles and this part
+        is not among them: the part is then reported as unaligned instead of being filed
+        somewhere plausible and wrong, which is how the trailing-digit rule failed.
+        """
+        if roles:
+            return roles.get(name)
+        return re.sub(r"\d+$", "", name)
 
     for _ in range(rounds):
         improved = False
@@ -1210,18 +1234,36 @@ def _relax(pos: dict, placed: list, sections: dict, rounds: int = 12) -> dict:
             break
 
     # and then force the repeats to match the first of their kind, part for part
+    report = {"repeat_groups": len(mirrored), "repeat_parts_aligned": 0,
+              "repeat_parts_unaligned": []}
     for group in mirrored.values():
         lead, rest = group[0], group[1:]
         order = sorted(by_section[lead], key=lambda n: (-pos[n][1], pos[n][0]))
-        rank = {re.sub(r"\d+$", "", n): i for i, n in enumerate(order)}
+        rank = {}
+        for i, n in enumerate(order):
+            r = role_of(n)
+            if r is not None:
+                rank[r] = i
         for sec in rest:
             slots = sorted((pos[n] for n in by_section[sec]),
                            key=lambda q: (-q[1], q[0]))
             members = by_section[sec]
-            keyed = sorted(members, key=lambda n: rank.get(re.sub(r"\d+$", "", n), 1e9))
+            keyed = sorted(members, key=lambda n: rank.get(role_of(n), 1e9))
             for name, slot in zip(keyed, slots):
                 pos[name] = slot
-    return pos
+            # Measured from where each part ENDED UP, against the place its counterpart
+            # holds in the lead. Counting the parts whose key was merely recognised
+            # overstates it badly: on the sheet this replaced it reported 21 of 27 where
+            # only 4 of 27 had actually landed in their counterpart's place, because six
+            # unkeyed parts sort to the end and shift every slot after them.
+            placed_order = sorted(members, key=lambda n: (-pos[n][1], pos[n][0]))
+            for j, n in enumerate(placed_order):
+                if rank.get(role_of(n)) == j:
+                    report["repeat_parts_aligned"] += 1
+                else:
+                    report["repeat_parts_unaligned"].append(n)
+    report["repeat_parts_unaligned"].sort()
+    return pos, report
 
 
 def _tb_section(name: str) -> str:
@@ -1291,7 +1333,8 @@ def transient(req: dict) -> dict:
             names, sections, order,
             measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT),
             row2=req.get("section_row2") or [])
-        pos = _relax(pos, req["placed"], sections)
+        pos, aligned = _relax(pos, req["placed"], sections,
+                              req.get("roles"), req.get("repeats"))
         headings = []
         placed_insts = {}
         for e in req["placed"]:
@@ -1370,7 +1413,8 @@ def transient(req: dict) -> dict:
     arrays = {str(c): np.real(frame[c].to_numpy()).astype(float) for c in frame.columns}
     path = out / f"{req['cell']}.npz"
     np.savez(path, **arrays)
-    return {"npz": str(path), "netlist": str(out / f"{req['cell']}.net"), "columns": list(arrays)}
+    return {"npz": str(path), "netlist": str(out / f"{req['cell']}.net"),
+            "columns": list(arrays), "aligned": aligned}
 
 
 def doctor(req: dict) -> dict:

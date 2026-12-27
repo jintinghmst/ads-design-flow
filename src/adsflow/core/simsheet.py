@@ -40,12 +40,28 @@ ALL_SECTIONS = SECTION_ORDER + SECTION_ROW2
 LABEL = "generic model, not MP2888A"
 
 
+# A phase index no real phase uses, for building a reference copy whose part names ARE the
+# roles. Nothing is simulated from it; only its names are read.
+ROLE_INDEX = 0
+
+
 class Sheet:
-    """A circuit whose every part knows which frame it belongs in."""
+    """A circuit whose every part knows which frame it belongs in, and which part of a
+    repeated section it is."""
 
     def __init__(self, title: str):
         self.circuit = ck.Circuit(title)
         self.section: dict[str, str] = {}
+        # part name -> the name it would carry in a phase with no number. Recorded as the
+        # part is built, never recovered from the name afterwards: the gate parts are
+        # RGH1A and RGH2A, with the phase index in the MIDDLE, and the trailing-digit rule
+        # that used to do this filed 6 of each phase's 27 parts in different places. The
+        # two legs then came out in different slot orders, which is the one thing a reader
+        # could previously tell at a glance.
+        self.role: dict[str, str] = {}
+        # section -> which repeated group it belongs to ("Phase 1" and "Phase 2" are both
+        # "phase"), so the layout does not have to guess that from a trailing digit either
+        self.repeat: dict[str, str] = {}
 
     def add(self, section: str, *elements) -> None:
         for e in elements:
@@ -142,8 +158,20 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
            ck.R("RHOT", "vh", "vic", d.r_hot_ohm),
            ck.C("CVIC", "vic", "0", d.c_vin_pin_f, ic_v=d.vin))
 
+    # Every phase is built by the same function, so the reference phase's parts line up
+    # with each real phase's part for part, in order. That is where the roles come from:
+    # no string surgery, and it is wrong only if _phase stops being one function, which
+    # the check below would catch.
+    reference = _phase(ROLE_INDEX, d)
     for k in range(1, d.phases + 1):
-        sh.add(f"Phase {k}", *_phase(k, d))
+        parts = _phase(k, d)
+        if [type(e).__name__ for e in parts] != [type(e).__name__ for e in reference]:
+            raise ValueError(f"phase {k} is not built like the reference phase: "
+                             f"{len(parts)} parts against {len(reference)}")
+        sh.add(f"Phase {k}", *parts)
+        sh.repeat[f"Phase {k}"] = "phase"
+        for e, ref in zip(parts, reference):
+            sh.role[e.name] = ref.name
     sh.circuit.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
     # the model card is drawn as a part, so it needs a frame like everything else
     sh.section["DBODY"] = "Device models"

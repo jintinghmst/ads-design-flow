@@ -219,7 +219,9 @@ def run_case(d: ss.SheetDesign, case: Case, backend, out_dir, sw_abs_max: float 
         dd, sh = _build(d, case)
         note = [f"{case.name}: {case.note}", ss.LABEL.upper()]
         res = backend.transient(sh.circuit, out_dir, bench="simsheet",
-                                sections=sh.section, section_order=ss.SECTION_ORDER, note=note)
+                                sections=sh.section, section_order=ss.SECTION_ORDER,
+                                section_row2=ss.SECTION_ROW2, note=note,
+                                roles=sh.role, repeats=sh.repeat)
         m = _measure(res, dd, case)
         for k, v in m.items():
             setattr(r, k, v)
@@ -232,7 +234,9 @@ def run_case(d: ss.SheetDesign, case: Case, backend, out_dir, sw_abs_max: float 
         if case.short_at_s is not None:
             sh2.add("Output and Load", ck_pulse(case.short_at_s), ck_switch())
         res2 = backend.transient(sh2.circuit, out_dir, bench="simsheet_half",
-                                 sections=sh2.section, section_order=ss.SECTION_ORDER)
+                                 sections=sh2.section, section_order=ss.SECTION_ORDER,
+                                 section_row2=ss.SECTION_ROW2,
+                                 roles=sh2.role, repeats=sh2.repeat)
         m2 = _measure(res2, dd, case)
         base = abs(m["vout_mean"]) or 1.0
         r.step_change = abs(m2["vout_mean"] - m["vout_mean"]) / base
