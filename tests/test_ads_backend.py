@@ -322,3 +322,16 @@ def test_the_driver_is_drawn_once_and_instantiated_per_phase(tmp_path):
     assert netlist.count("buck_adsflow_simsheet_controller:CTRL") == 1
     flat = b.transient(sh.circuit, tmp_path / "flat", bench="simsheet", **kw)
     assert float(hier["vout"][-1]) == pytest.approx(float(flat["vout"][-1]), rel=1e-9)
+
+
+@pytest.mark.ads
+def test_a_fresh_project_draws_a_sheet_with_no_cells(tmp_path):
+    """The first drawing in a new workspace, with nothing drawn apart. The geometry probe's
+    registration of the project library once created the library folder before the
+    workspace existed, and the open that followed found no lib.defs; every other path had
+    opened the workspace earlier and never saw it."""
+    from adsflow.core import simsheet as ss
+    b = open_backend(_project(tmp_path))
+    sh = ss.build(ss.SheetDesign(), 2e-6)
+    res = b.draw(sh.circuit, bench="simsheet", sections=sh.section, section_order=ss.SECTION_ORDER)
+    assert res["drawn"]["wired_nets"] > 0 and not res.get("subcells")

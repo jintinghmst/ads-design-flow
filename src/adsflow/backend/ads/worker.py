@@ -1614,7 +1614,12 @@ def transient(req: dict) -> dict:
     de, db_uu = _de()
     from keysight.edatoolbox import ads
     import keysight.ads.dataset as dataset
-    # The cells drawn apart come first: the sheet above places their symbols, so they
+    # The sheet's own workspace and library first, as build_schematic opens them. The
+    # geometry probe registers the project library in its scratch workspace, and on a
+    # fresh project that registration created the library folder before the workspace
+    # existed; the workspace open then found a folder with no lib.defs and failed.
+    _library(req, _workspace(req))
+    # The cells drawn apart come next: the sheet above places their symbols, so they
     # have to exist before its geometry is measured.
     subreports = [_build_subcell(req, sc) for sc in (req.get("subcells") or [])]
     # Measured before the sheet's own design is opened: the probe writes a scratch cell,
