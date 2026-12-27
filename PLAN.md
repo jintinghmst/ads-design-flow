@@ -206,11 +206,22 @@ the repeats, and a test asserts the call site keeps doing so.
 Sub-sheets per section with a top-level block diagram. This is a judgement call about the
 deliverable, not a technical one, and needs the user's decision.
 
-**1.6 The render-and-critique loop.** Now possible and not before: `sheetview` draws the
-geometry read back out of ADS, so a generated sheet can be looked at, criticised and
-revised. This is the loop the EEschematic paper calls Visual Chain-of-Thought, and it is
-what found both layout faults the geometric checks passed. Automate: render after every
-placement change, compare against the reference set, keep the rules that survive.
+**1.6 The render-and-critique loop. DONE.** `core/sheetreview.review` is the loop as one
+call: draw the sheet without simulating it (a `draw_only` path in the worker: seconds, where
+the simulation is minutes), read the geometry back out of ADS, run every check the project
+has against that geometry -- frames, labels, orientation, rail and shunts, group
+separation, repeat alignment -- render the picture, and write `simsheet.png` and
+`simsheet_review.json` side by side with a one-line `verdict` naming what failed.
+`review_sheet` is the tool: it builds the sheet from the real parts through the suite's own
+context, so the sheet it judges is the design's. The checks are the rules the references
+were turned into (1.7); the picture is for what the checks cannot reach, which is why the
+tool's doc says to look at it. Confirmed on ADS 2026 in 27 seconds end to end.
+
+What this does not do: it does not compare pixels with the reference images, and it is
+not run by anything automatically -- it is a tool the flow's stage 3 now names. Wiring it
+to run after every `transient` would cost a draw per simulation for sheets that have not
+changed; running it after every change to the builder is the discipline, and the skill
+says so.
 
 **1.7 Turn the references into rules. DONE, with one rule found not to discriminate.**
 From `design/references/COMPARISON.md`: a capacitor with one end on ground vertical

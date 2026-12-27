@@ -1605,6 +1605,12 @@ def transient(req: dict) -> dict:
                             SYMBOL_FONT, TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
         tr.commit()
     design.save_design()
+    if req.get("draw_only"):
+        # The sheet is drawn and saved and nothing is simulated. This is the review
+        # loop's path (core/sheetreview.py): drawing takes seconds and the simulation
+        # minutes, and looking at the sheet does not need the second.
+        return {"drawn": drawn, "aligned": aligned, "cell": req["cell"],
+                "library": req["library"], "workspace": req["workspace"]}
     out = Path(req["out_dir"])
     out.mkdir(parents=True, exist_ok=True)
     netlist = design.generate_netlist()

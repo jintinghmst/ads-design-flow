@@ -119,8 +119,11 @@ library=..., cell=...)`.
    every null with its source (`fetch_part_data` "apply" copies the recorded values), then
    `verify`. Any FAIL blocks the layout: change the parts or schematic and re-run in the next
    iteration until no FAIL remains.
-3. Close what INCOMPLETE checks can be closed; the rest become open items.
-4. `write_schematic_review`, then **stop**: show the part table, the check table, the open
+3. `review_sheet` draws the simulation sheet from the real parts, checks the drawing and
+   renders it (`sim/figures/simsheet.png`). Fix what its `verdict` names, and look at the
+   picture: the checks catch known faults, only the picture shows new ones.
+4. Close what INCOMPLETE checks can be closed; the rest become open items.
+5. `write_schematic_review`, then **stop**: show the part table, the check table, the open
    items, and the PDF paths; ask the user to accept the review or ask for changes. On
    acceptance: `approve_record(record="schematic_review", ...)`.
 

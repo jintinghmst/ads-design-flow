@@ -223,6 +223,27 @@ def verify(project_dir: str, circuit: str = "buck", iteration: int | None = None
     return suites.run(project_dir, circuit, iteration) | {"next": design.status(project_dir)["next"]}
 
 
+def review_sheet(project_dir: str, iteration: int | None = None) -> dict:
+    """Draw the closed-loop simulation sheet from the real parts, read it back out of ADS,
+    check it and render it: iteration<N>/sim/figures/simsheet.png and simsheet_review.json.
+    The checks read the drawing, not the request: every part inside its section's frame,
+    no labels on top of each other, grounded parts upright, the current path drawn as a
+    rail with its shunts hanging under their nodes, whitespace between groups rather than
+    between parts, and both phase legs drawn identically. ``verdict`` says which failed.
+    Nothing is simulated. Run it after any change to how the sheet is built, and look at
+    the picture: the checks test for known faults, and only the picture shows new ones.
+    Allowed from stage 2; needs ADS."""
+    from .core import partsheet, sheetreview
+    from .core.suites import buck
+    design.require_stage(project_dir, 2)
+    ctx = buck.context(project_dir, iteration)
+    rep = sheetreview.review(open_backend(project_dir), partsheet.sheet_design_from(ctx), ctx.F.figures)
+    keep = ("verdict", "readable", "picture", "review", "parts", "wire_segments", "repeat_alignment")
+    lists = ("parts_outside_any_frame", "frames_that_overlap", "labels_on_top_of_each_other",
+             "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice")
+    return {k: rep.get(k) for k in keep} | {"problems": {k: rep[k] for k in lists if rep.get(k)}}
+
+
 # ── layout (stage 4) ──
 
 def start_layout(project_dir: str) -> dict:
@@ -302,4 +323,4 @@ def read_board(project_dir: str) -> dict:
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
          design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
          start_layout, start_board, place_parts, route_board, read_board, pin_positions,
-         export_bom]
+         export_bom, review_sheet]

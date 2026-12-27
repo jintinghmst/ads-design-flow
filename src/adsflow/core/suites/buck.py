@@ -1565,12 +1565,11 @@ def _normalise(d: dict) -> dict:
     return d
 
 
-def run(project: str | Path, iteration: int | None = None, settings: Settings = SETTINGS, extra=None,
-        documents=("pdf",)) -> dict:
-    """Run the standard buck verification on ``project`` and write
-    ``iteration<N>/reports/buck_verification.pdf`` (charts in ``sim/figures``, the checks and
-    the transient grid as JSON in ``sim/results``). ``extra``: a function ctx -> [Check] whose
-    checks follow the standard ones; it never replaces or reorders them."""
+def context(project: str | Path, iteration: int | None = None,
+            settings: Settings = SETTINGS) -> Context:
+    """The design as the suite reads it, from the iteration's inputs: what run() builds
+    before any check. Anything else that needs the design's values -- the simulation sheet
+    drawn from the real parts -- builds it here, so it cannot read them differently."""
     project = Path(project)
     if not project.is_dir():                       # never create a project folder
         raise ValueError(f"no project folder {project}")
@@ -1578,8 +1577,18 @@ def run(project: str | Path, iteration: int | None = None, settings: Settings = 
     path = F.inputs / INPUTS_FILE
     if not path.is_file():
         template(project, F.iteration)
-    inputs = _normalise(load_json(path))
-    ctx = Context(project, F, inputs, settings)
+    return Context(project, F, _normalise(load_json(path)), settings)
+
+
+def run(project: str | Path, iteration: int | None = None, settings: Settings = SETTINGS, extra=None,
+        documents=("pdf",)) -> dict:
+    """Run the standard buck verification on ``project`` and write
+    ``iteration<N>/reports/buck_verification.pdf`` (charts in ``sim/figures``, the checks and
+    the transient grid as JSON in ``sim/results``). ``extra``: a function ctx -> [Check] whose
+    checks follow the standard ones; it never replaces or reorders them."""
+    ctx = context(project, iteration, settings)
+    project, F = ctx.root, ctx.F
+    path = F.inputs / INPUTS_FILE
     checks = run_slots(slots(ctx), ctx, F.figures)
     if extra is not None:
         for c in extra(ctx):

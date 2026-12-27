@@ -209,6 +209,12 @@ class AdsBackend:
             return {"board": None} | rec
         return call_worker(self._req("read_board")) | rec | {"fingerprint": self.board_fingerprint()}
 
+    def draw(self, circuit: ck.Circuit, bench: str = "", **sheet) -> dict:
+        """Draw a sheet without simulating it. ``sheet`` is what transient() takes to lay
+        it out (sections, section_order, section_row2, roles, repeats, groups, spine,
+        note, purpose). Returns the worker's drawing report plus ``placed``."""
+        return self.transient(circuit, None, bench, draw_only=True, **sheet)
+
     def read_sheet(self, bench: str = "") -> dict:
         """Geometry of a drawn testbench sheet, for checking it is actually readable."""
         lib, cell = self._cell_library(bench)
@@ -263,7 +269,7 @@ class AdsBackend:
                   note: list | None = None, purpose: str | None = None,
                   section_row2: list | None = None, roles: dict | None = None,
                   repeats: dict | None = None, groups: dict | None = None,
-                  spine: dict | None = None) -> dict:
+                  spine: dict | None = None, draw_only: bool = False) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
@@ -292,11 +298,16 @@ class AdsBackend:
                                     groups=groups or {}, spine=spine or {}, layout=layout,
                                     note=note or [],
                                     purpose=purpose or self.PURPOSE.get(bench, ""),
-                                    out_dir=str(Path(out_dir) / sub)))
+                                    out_dir=str(Path(out_dir) / sub) if out_dir is not None else "",
+                                    draw_only=draw_only))
         # How the drawing went, kept beside the run rather than mixed into it: the result
         # of transient() is node arrays keyed by net name, and a report smuggled in there
         # would be indistinguishable from a net called "aligned".
         self.last_sheet = res.get("aligned") or {}
+        if draw_only:
+            # the drawing report and the parts as rendered, which is what the review
+            # needs to derive the layout and the intent it checks the drawing against
+            return res | {"placed": placed}
         import numpy as np
         data = dict(np.load(res["npz"]))
         # ADS names a node column after its wire label ("VOUT"), a device column after the device

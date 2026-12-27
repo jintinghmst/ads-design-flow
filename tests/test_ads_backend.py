@@ -277,3 +277,18 @@ def test_a_grounded_part_is_drawn_upright_with_its_ground_at_the_bottom(tmp_path
     # "not reported", which is what a vacuous check returns
     (ax, ay), (bx, by_) = drawn["C1"]["1"], drawn["C1"]["2"]
     assert abs(by_ - ay) > abs(bx - ax) and by_ < ay
+
+
+@pytest.mark.ads
+def test_the_review_loop_draws_checks_and_renders_without_simulating(tmp_path):
+    """PLAN 1.6 as one call: draw the two-phase sheet, read it back, run every check
+    against the drawing, render it. Nothing is simulated, so it takes seconds, which is
+    what makes running it after every change possible."""
+    from adsflow.core import sheetreview, simsheet as ss
+    b = open_backend(_project(tmp_path))
+    rep = sheetreview.review(b, ss.SheetDesign(), tmp_path / "review")
+    assert rep["verdict"] == "readable", rep["verdict"]
+    assert rep["parts"] == 125 and rep["repeat_alignment"]["repeat_parts_unaligned"] == []
+    assert (tmp_path / "review" / "simsheet.png").is_file()
+    assert (tmp_path / "review" / "simsheet_review.json").is_file()
+    assert not (tmp_path / "review" / "ads_simsheet").exists()      # no simulation output

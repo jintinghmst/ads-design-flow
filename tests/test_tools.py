@@ -63,3 +63,18 @@ def test_server_lists_every_tool_over_stdio(tmp_path):
     names, res = asyncio.run(run())
     assert names == {f.__name__ for f in tools.TOOLS}
     assert not res.is_error and "write the specification" in json.dumps(res.structured_content or res.content[0].text)
+
+
+def test_review_sheet_refuses_where_nothing_can_draw(tmp_path):
+    """The fake backend cannot draw a sheet, and the tool must say so rather than judge a
+    drawing that does not exist. It is reached the same way verify is -- the suite's own
+    context from the iteration's inputs -- so the sheet it would draw is the design's."""
+    from adsflow.core.circuit import SimulationUnavailable
+    p = str(tmp_path)
+    tools.create_project(p, backend="fake")
+    tools.write_spec(p, "Buck", [REQ], documents=[])
+    tools.approve_record(p, "specification", "user", "I accept", documents=[])
+    tools.build_schematic(p, [L1, C1], [["L1", "1", "SW"], ["L1", "2", "VOUT"], ["C1", "1", "VOUT"],
+                                        ["C1", "2", "GND"]])
+    with pytest.raises(SimulationUnavailable):
+        tools.review_sheet(p)
