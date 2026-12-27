@@ -43,7 +43,10 @@ class Component:
     # is readable for a handful of parts and not much else.
     x: float | None = None
     y: float | None = None
-    angle: float = 0.0
+    # None means "the flow decides": a two-terminal part with one end on ground is stood
+    # upright with the ground at the bottom (core.orient), everything else is left alone.
+    # A number here is the caller overriding that, and overrides it.
+    angle: float | None = None
 
 
 @dataclass

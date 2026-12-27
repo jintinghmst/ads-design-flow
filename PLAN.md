@@ -45,6 +45,7 @@ circular. Both are worse than nothing, because they read like assurance.
 | Five test cases | each gated on steady state, time-step halving, switch-node sanity |
 | Provenance | 14 values sourced, 12 assumed and each carrying a range |
 | Sheet / parts cross-check | compares the simulation sheet with the real parts, by construction |
+| Part orientation | `orient.violations` reads the drawn pins back and fails on the old all-at-angle-0 sheet |
 | BOM, report, people/machine split | generated, with gaps named rather than hidden |
 
 ### Built, not trustworthy
@@ -77,14 +78,53 @@ create meaning because every slot is equidistant: it only reorders. Needs sub-ci
 detection (a phase leg, a capacitor bank, an RC network), tight packing within a group,
 whitespace between groups.
 
-**1.2 Rotation and mirroring.** Every part is currently placed at angle 0. References put
-every ground-referenced capacitor vertical and resistors along the path they serve. Cheap
-to implement, large visually, and the schema already exists in the literature (the
-EEschematic JSON carries `rotation` and `flip`).
+**1.2 Rotation. DONE.** `core/orient.py` decides, from what a part is wired to and nothing
+else, that a two-terminal part with one end on ground stands upright with the ground at the
+bottom and that everything else lies along the path it serves. It decides *intent*, never an
+angle: an angle only means something against a symbol's own orientation, so the backend
+measures the symbol it is about to place (`worker._pin_geometry`) and converts
+(`worker._angle_for`). Measured on ADS 2026, every two-pin symbol in use is drawn lying
+down -- so a fixed 270 degrees would work *today*, which is exactly the unsourced constant
+this project keeps being bitten by.
 
-**1.3 Ground and power as symbols.** Ground is currently the net name `"0"`; references use
-a local symbol pointing down, repeated freely rather than wired across the page. Power
-rails point up. This is convention, it is checkable, and it removes long crossing wires.
+`orient.violations` is the half that can fail: it reads the pin coordinates back off the
+drawn sheet and names every part not drawn as asked. It is wired into
+`simsheet.readability`, and run against the old sheet -- every part at angle 0 -- it
+reports **51 of the 118 two-terminal parts as drawn the wrong way**, which is the test that
+it is capable of failing at all. Of the 125 parts on the two-phase sheet, 51 now stand on a
+ground symbol, 67 lie along the path they serve, and 7 have more or fewer than two pins and
+are left to their own symbols. Confirmed end to end on ADS 2026
+(`test_a_grounded_part_is_drawn_upright_with_its_ground_at_the_bottom`).
+
+Measured on the drawn sheet, rule off against rule on: upright parts 0 -> 51, wire
+segments **242 -> 250** (+3.3%), stacked labels 0 both, and the final node voltage
+identical to thirteen significant figures -- the netlist means exactly what it did, which
+is the thing that had to be true. The 242 reproduces the figure recorded in `c15d44f`, so
+the comparison is measuring the same sheet that commit measured.
+
+**And it does not fix the complaint.** Rendered and looked at, the sheet still reads as a
+parts bin. Fifty-one parts standing on ground symbols is a real local gain -- which parts
+terminate on ground is now legible at a glance -- but the uniform lattice dominates, and
+turning half of a lattice leaves a lattice. There is still no half-bridge to see and no
+current path from the input through the inductor to the load. This is 1.1's argument
+arriving from the other direction: rotation was correctly scoped as cheap and locally
+valuable, and the parts-bin impression breaks on grouping and variable spacing, not here.
+
+Mirroring is not done and is not obviously needed yet.
+
+**1.3 Ground and power as symbols. GROUND WAS ALREADY DONE; POWER CANNOT BE.** The claim
+above was stale: `worker._draw_nets` has been ending every ground net on an `ads_rflib`
+`GROUND` symbol -- with a shared trunk where the pins line up -- since the sheet was first
+drawn with real wires, and it is confirmed on ADS 2026.
+
+Power rails are a different matter and the answer is no. **ADS has no power-rail symbol.**
+`$HPEESOF_DIR/oalibs/itemmap.txt` lists `GROUND`/`SYM_Ground` and nothing equivalent for a
+supply; `GLOBALNODE` exists and its semantics are unverified; `DC_Feed` is a real RF
+component and putting one on a rail would change the netlist. The ADS idiom for a rail is
+the labelled stub, which is what `_draw_nets` already draws. Unless `GLOBALNODE` turns out
+to be a pure annotation, "power rails point up" is a KiCad convention that does not
+transfer, and chasing it would mean generating a fake one-pin symbol and hoping the
+netlister ignores it.
 
 **1.4 Repeated sections drawn identically.** Half-done. The current rule strips a trailing
 phase digit, so `RM1A` and `RGH1A` -- digit in the middle -- still land differently: 15 of

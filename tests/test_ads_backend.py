@@ -239,3 +239,41 @@ def test_machinery_lands_in_its_own_workspace(tmp_path):
     for bench in ("", "switchcheck", "probe"):
         lib, _ = be._cell_library(bench)
         assert be._workspace_for(lib) == work_ws, f"{bench!r} escaped the machinery workspace"
+
+
+@pytest.mark.ads
+def test_a_grounded_part_is_drawn_upright_with_its_ground_at_the_bottom(tmp_path):
+    """The orientation rule, checked against ADS's own geometry rather than the request.
+
+    Three parts and two libraries. Measured on ADS 2026, every one of R, L, C, Diode and
+    V_DC is drawn lying down with pin 1 left and pin 2 right, so today a fixed 270 degrees
+    would pass this test too. That is a fact about this release, not a property of symbol
+    libraries, and it is exactly the kind of constant this project has been bitten by: the
+    backend measures the symbol it is about to place instead of carrying a table, and
+    ``test_the_same_intent_gives_a_different_angle_to_a_different_symbol`` covers the
+    conversion itself for a symbol drawn the other way.
+    """
+    from adsflow.backend.api import Component, Pin
+    from adsflow.core import orient as ori
+    b = open_backend(_project(tmp_path))
+    comps = [Component("R1", "10 Ohm", {}, [Pin("1"), Pin("2")], "ads_rflib:R"),
+             Component("C1", "1 uF", {}, [Pin("1"), Pin("2")], "ads_rflib:C"),
+             Component("V1", "5 V", {}, [Pin("1"), Pin("2")], "ads_sources:V_DC")]
+    wires = [("R1", "1", "VIN"), ("R1", "2", "VOUT"),
+             ("C1", "1", "VOUT"), ("C1", "2", "GND"),
+             ("V1", "1", "VIN"), ("V1", "2", "GND")]
+    b.build_schematic(comps, wires)
+
+    nets: dict = {}
+    for ref, pin, net in wires:
+        nets.setdefault(ref, {})[pin] = net
+    intent = {ref: o for ref, m in nets.items() if (o := ori.orient(m))}
+    assert intent["C1"].axis == ori.VERTICAL and intent["C1"].bottom_pin == "2"
+    assert intent["R1"].axis == ori.HORIZONTAL
+
+    drawn = b.pin_positions()
+    assert ori.violations(intent, drawn) == [], drawn
+    # and the rule actually moved something: C1 is upright on the sheet, not merely
+    # "not reported", which is what a vacuous check returns
+    (ax, ay), (bx, by_) = drawn["C1"]["1"], drawn["C1"]["2"]
+    assert abs(by_ - ay) > abs(bx - ax) and by_ < ay

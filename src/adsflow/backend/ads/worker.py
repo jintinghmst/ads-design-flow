@@ -376,6 +376,92 @@ def _pin_points(inst) -> dict[str, tuple[float, float]]:
     return out
 
 
+# ── orientation ──
+# The core decides INTENT ("upright, grounded end at the bottom", core/orient.py) and never
+# an angle, because an angle only means something against a symbol's own default
+# orientation: "upright, pin 2 down" is 270 degrees for a symbol drawn lying down with pin
+# 1 on the left, and 0 for one already drawn that way up.
+#
+# Measured on ADS 2026, every two-pin symbol this backend places -- ads_rflib R, L, C and
+# Diode, ads_sources V_DC -- is drawn lying down, pin 1 left and pin 2 right. So a fixed
+# 270 would work today. It is still asked of ADS rather than written down, because a table
+# of which way every cell in the library is drawn is exactly the kind of constant this
+# project keeps being bitten by: correct when written, wrong after a release, and silent
+# either way. One probe cell is cheaper than finding out.
+
+ANGLES = (0.0, 90.0, 180.0, 270.0)
+
+
+def _rotate(pt: tuple, deg: float) -> tuple:
+    """A point about the instance origin, anticlockwise, which is how ADS measures angle."""
+    a = math.radians(deg)
+    c, s = math.cos(a), math.sin(a)
+    return (pt[0] * c - pt[1] * s, pt[0] * s + pt[1] * c)
+
+
+def _axis_of(p: tuple, q: tuple) -> str:
+    return "vertical" if abs(q[1] - p[1]) > abs(q[0] - p[0]) else "horizontal"
+
+
+def _angle_for(want: dict, geom: dict) -> float:
+    """The angle that draws a symbol the way the core asked it to be drawn.
+
+    ``want`` is {"axis", "bottom_pin"}; ``geom`` is {pin: (x, y)} relative to the symbol's
+    own origin, measured by :func:`_pin_geometry`. Returns 0.0 when there is no opinion,
+    when the symbol has other than two pins, or when no quarter turn satisfies the intent
+    -- a part left at 0 is merely conventional, where a part turned on a guess is wrong.
+    """
+    if not want or not geom or len(geom) != 2:
+        return 0.0
+    axis = want.get("axis")
+    bottom = want.get("bottom_pin")
+    (ka, pa), (kb, pb) = sorted(geom.items())
+    for deg in ANGLES:
+        ra, rb = _rotate(pa, deg), _rotate(pb, deg)
+        if _axis_of(ra, rb) != axis:
+            continue
+        if bottom is None:
+            return deg
+        if (ka if ra[1] < rb[1] else kb) == str(bottom):
+            return deg
+    return 0.0
+
+
+def _pin_geometry(req: dict, models: list) -> dict:
+    """Where each symbol's pins sit, relative to its origin, when placed at angle 0.
+
+    One scratch cell, one instance of each distinct symbol, read back through the same
+    ``inst_terms``/``snap_point`` route everything else uses. It is written to the
+    machinery workspace when the caller names one: a probe cell is machinery, and the
+    project has already had testbench cells reported three times for sitting next to the
+    deliverables.
+    """
+    de, db_uu = _de()
+    probe = req.get("probe") or {}
+    scratch = {**req, "cell": "adsflow_symbols"}
+    if probe.get("workspace"):
+        scratch["workspace"] = probe["workspace"]
+    if probe.get("library"):
+        scratch["library"] = probe["library"]
+    _workspace(scratch)
+    _library(scratch, de.active_workspace())
+    design = _design(scratch, "schematic", REPLACE, create=True)
+    out: dict = {}
+    with de.db.Transaction(design) as tr:
+        design.clear_design()
+        for i, model in enumerate(sorted({m for m in models if m})):
+            lib, _, cell = model.partition(":")
+            at = (i * 8.0, 0.0)
+            try:
+                inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), at, angle=0)
+            except Exception:
+                continue                      # a symbol that will not place is build's problem
+            out[model] = {k: (x - at[0], y - at[1]) for k, (x, y) in _pin_points(inst).items()}
+        tr.commit()
+    design.save_design()
+    return out
+
+
 def _draw_nets(design, components: list[dict], placed: dict) -> dict:
     """Draw every net the way a reader needs to see it, not the way that is quickest to emit.
 
@@ -644,6 +730,9 @@ def build_schematic(req: dict) -> dict:
         # a 16-pin symbol lost ten nets with nothing reported.
         c["model"] = _generate_symbol(req, cell, pins, c.get("pin_names") or {})
         generated.append({"ref": c["ref"], "asked_for": f"{lib}:{cell}", "generated": c["model"]})
+    # after the symbol substitution above, so a generated symbol is measured and not the
+    # cell that was asked for and did not exist
+    geom = _pin_geometry(req, [c["model"] for c in req["components"]])
     design = _design(req, "schematic", REPLACE, create=True)
     placed = {}
     with de.db.Transaction(design) as tr:
@@ -652,8 +741,12 @@ def build_schematic(req: dict) -> dict:
             lib, cell = c["model"].split(":", 1)
             at = ((_snap(c["x"]), _snap(c["y"])) if c.get("x") is not None and c.get("y") is not None
                   else ((k % 8) * 4.0, -(k // 8) * 4.0))
+            # an angle the caller stated wins: they are looking at the sheet and the rule
+            # is not. Only where they said nothing does the orientation rule decide.
+            angle = (float(c["angle"]) if c.get("angle") is not None
+                     else _angle_for(c.get("orient"), geom.get(c["model"]) or {}))
             inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), at, name=c["ref"],
-                                       angle=float(c.get("angle") or 0.0))
+                                       angle=angle)
             if c.get("value_param") and c.get("value"):
                 _set_param(inst, c["value_param"], c["value"])
             for key, v in (c.get("fields") or {}).items():
@@ -1176,6 +1269,10 @@ def transient(req: dict) -> dict:
     de, db_uu = _de()
     from keysight.edatoolbox import ads
     import keysight.ads.dataset as dataset
+    # Measured before the sheet's own design is opened: the probe writes a scratch cell,
+    # and opening a second design inside this one's transaction is not something the API
+    # is documented to allow.
+    geom = _pin_geometry(req, [e["model"] for e in req["placed"]])
     design = _design(req, "schematic", REPLACE, create=True)
     with de.db.Transaction(design) as tr:
         design.clear_design()
@@ -1200,8 +1297,9 @@ def transient(req: dict) -> dict:
         for e in req["placed"]:
             lib, cell = e["model"].split(":", 1)
             x, y = pos[e["name"]]
+            angle = _angle_for(e.get("orient"), geom.get(e["model"]) or {})
             inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (x, y),
-                                       name=e["name"], angle=0)
+                                       name=e["name"], angle=angle)
             for p, v in e["params"].items():
                 _set_param(inst, p, v)
             placed_insts[e["name"]] = inst
@@ -1313,6 +1411,11 @@ def read_sheet(req: dict) -> dict:
     box = lambda b: [float(b.x1), float(b.y1), float(b.x2), float(b.y2)]
     parts = {inst.name: box(inst.bbox) for inst in design.instances
              if inst.cell_name not in SIM_CELLS}
+    # Pin coordinates as well as bounding boxes. A bounding box includes the part's label,
+    # so an upright capacitor with a long name has a box wider than it is tall: checking
+    # orientation against the box would report the wrong answer with great confidence.
+    pins = {inst.name: {k: list(v) for k, v in _pin_points(inst).items()}
+            for inst in design.instances if inst.cell_name not in SIM_CELLS}
     rects, texts, wires, kinds = [], [], [], {}
     for shape in design.shapes:
         kind = type(shape).__name__
@@ -1326,7 +1429,7 @@ def read_sheet(req: dict) -> dict:
             texts.append({"text": shape.text_string, "bbox": box(shape.bbox)})
         elif kind == "Rect":
             rects.append(box(shape.bbox))
-    return {"parts": parts, "rects": rects, "texts": texts,
+    return {"parts": parts, "pins": pins, "rects": rects, "texts": texts,
             "kinds": kinds, "wires": wires}
 
 

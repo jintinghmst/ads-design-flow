@@ -230,13 +230,20 @@ def _overlap(a, b, slack: float = 0.0) -> bool:
             and a[1] < b[3] - slack and b[1] < a[3] - slack)
 
 
-def readability(geometry: dict, sections: dict) -> dict:
+def readability(geometry: dict, sections: dict, intent: dict | None = None) -> dict:
     """Check a drawn sheet against the complaint it exists to answer.
 
     "Parts are still isolated and text are stacked on top of each other" is a geometric
     statement, so it can be checked geometrically rather than argued about: every part
     inside the frame of its own section, frames that do not run into each other, and no
     two labels occupying the same space.
+
+    Given ``intent`` (``core.orient.plan`` over the rendered circuit) it also answers
+    whether each part is drawn the way round it was meant to be, read from the pin
+    coordinates on the sheet rather than from the request that drew it. Without it that
+    question is left out rather than answered with a default: these three checks all
+    returned ``readable: True`` on a sheet that read as a parts bin, and silently widening
+    their scope is how that happens again.
     """
     parts = geometry.get("parts") or {}
     rects = [list(map(float, r)) for r in (geometry.get("rects") or [])]
@@ -262,10 +269,19 @@ def readability(geometry: dict, sections: dict) -> dict:
                         list(map(float, texts[j]["bbox"])), slack=0.01):
                 stacked.append((texts[i]["text"][:40], texts[j]["text"][:40]))
 
-    return {
+    wrong_way = []
+    if intent:
+        from .orient import violations
+        wrong_way = violations(intent, geometry.get("pins") or {})
+
+    out = {
         "parts": len(parts), "frames": len(rects), "labels": len(texts),
         "parts_outside_any_frame": outside,
         "frames_that_overlap": frame_clashes,
         "labels_on_top_of_each_other": stacked,
         "readable": not outside and not frame_clashes and not stacked,
     }
+    if intent:
+        out["parts_drawn_the_wrong_way"] = wrong_way
+        out["readable"] = out["readable"] and not wrong_way
+    return out

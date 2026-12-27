@@ -35,6 +35,10 @@ To repeat the check on another machine or release:
 | `inst.inst_terms` (`is_numbered`, `term_number`, `net`, `inst_pins`); `term_name` **raises** on a numbered terminal, so it may only be read when `is_numbered` is false | run on ADS 2026 |
 | `pin.snap_point` (`.x`, `.y`), `design.add_wire([...])`, `wire.add_wire_label(net)`; a wire label is what sets the net | run on ADS 2026 |
 | A `GROUND` symbol's pin sits at the symbol's own origin, so placing it at the end of a pin stub grounds that pin | run on ADS 2026 |
+| `angle=` on `add_instance` turns the symbol anticlockwise, and the pins read back through `inst_terms`/`snap_point` follow it | run on ADS 2026 |
+| A symbol's own orientation, read by placing one instance at angle 0 and taking its pin snap points relative to the placement point (`worker._pin_geometry`) | run on ADS 2026 |
+| **Every two-pin symbol measured is drawn lying down**, pin 1 left and pin 2 right, 1.0 apart: `ads_rflib` `R`, `L`, `C`, `Diode` and `ads_sources` `V_DC`. This is a fact about ADS 2026, not a rule -- the backend measures rather than tabulating it, so a symbol drawn the other way is turned correctly instead of silently laid on its side | run on ADS 2026 |
+| There is **no power-rail symbol** in ADS: `$HPEESOF_DIR/oalibs/itemmap.txt` has `GROUND`/`SYM_Ground` and nothing equivalent for a supply. `GLOBALNODE` exists and is **unverified**. Rails are drawn as labelled stubs, which is the ADS idiom | `itemmap.txt`, ADS 2026 |
 | `design.instances["C1"]`, iteration over `design.instances`, `inst.cell_name`, `inst.view_name`, `inst.name` | run on ADS 2026 |
 | `inst.library_name` is the instance's library (**not** `inst.lib_name`, which does not exist) | run on ADS 2026 |
 | `inst.props` iterates, each with `.name` and `.value`; `inst.props.find(key)`; `de.db.StringProp.create(inst, key, value)` round-trips MPN / Manufacturer / LCSC | run on ADS 2026 |

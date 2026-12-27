@@ -20,6 +20,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from ...core import circuit as ck
+from ...core import orient
 from ..api import Component, Pin, Placement, Pour, Stackup, Trace, ViaPlacement, config
 from .components import COMPONENTS, UNITS
 from .worker import tree_hash
@@ -82,6 +83,12 @@ class AdsBackend:
     def _req(self, op: str, **kw) -> dict:
         return {"op": op, "workspace": str(self.workspace), "library": self.library, "cell": self.cell} | kw
 
+    def _probe(self) -> dict:
+        """Where the symbol-geometry probe cell is written. Machinery, so it goes in the
+        machinery workspace rather than beside the deliverables."""
+        lib = f"{self.library}_work"
+        return {"workspace": str(self._workspace_for(lib)), "library": lib}
+
     def _view(self, view: str) -> Path:
         return self.workspace / self.library / self.cell / view
 
@@ -133,8 +140,9 @@ class AdsBackend:
             reqs.append({"ref": c.ref, "value": c.value, "model": c.model, "fields": c.fields,
                          "pins": pins[c.ref], "value_param": value_param,
                          "pin_names": {p.number: p.name for p in c.pins if p.name},
-                         "x": c.x, "y": c.y, "angle": c.angle})
-        res = call_worker(self._req("build_schematic", components=reqs))
+                         "x": c.x, "y": c.y, "angle": c.angle,
+                         "orient": (o.as_json() if (o := orient.orient(pins[c.ref])) else None)})
+        res = call_worker(self._req("build_schematic", components=reqs, probe=self._probe()))
         drawn = {k: v for k, v in res.items() if k in ("wired_nets", "labelled_nets",
                                                        "ground_nets", "wires", "crowded_pins",
                                                        "unroutable_nets", "trunks", "loose_stubs")}
@@ -262,7 +270,7 @@ class AdsBackend:
         lib, cell = self._cell_library(bench)
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, library=lib, placed=placed, tran=tran,
-                                    workspace=str(self._workspace_for(lib)),
+                                    workspace=str(self._workspace_for(lib)), probe=self._probe(),
                                     sections=sections or {}, section_order=section_order or [],
                                     section_row2=section_row2 or [],
                                     note=note or [],
@@ -293,7 +301,12 @@ def render(c: ck.Circuit) -> tuple[list[dict], dict]:
                 return v
             return _fmt(v, UNITS.get(k, "")) if isinstance(v, (int, float)) else str(v)
         params = {names[k]: one(k, v) for k, v in values.items() if v is not None and k in names}
-        placed.append({"kind": kind, "name": name, "model": f"{lib}:{cell}", "pins": pins, "params": params})
+        # How the part should sit, decided from what it is wired to and nothing else. The
+        # worker turns this into an angle once it has measured the symbol; see core.orient
+        # for why the angle cannot be decided here.
+        o = orient.orient(pins)
+        placed.append({"kind": kind, "name": name, "model": f"{lib}:{cell}", "pins": pins,
+                       "params": params, "orient": o.as_json() if o else None})
 
     for m in c.models:
         put("DiodeModel", m.name, {}, {"i_s": m.i_s, "n": m.n, "r_s": m.r_s})

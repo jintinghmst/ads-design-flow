@@ -114,18 +114,22 @@ def build_schematic(project_dir: str, components: list, connections: list) -> di
     pins [{number, name}], x, y, angle}]; connections: [[ref, pin number, net]]. Every component
     should carry its MPN so stage 3 can fetch its data. A redraw after the schematic review
     reopens it.
-    Give ``x``, ``y`` (and ``angle``) to place a part where it belongs: parts that work together
-    placed together get short wires and a sheet that can be read. Without them the parts land on
-    a plain grid. Nets of a few pins are wired pin to pin and labelled once; a net on more than
-    four pins is treated as a rail and labelled at each pin instead; ground ends on a GROUND
-    symbol.
+    Give ``x``, ``y`` to place a part where it belongs: parts that work together placed
+    together get short wires and a sheet that can be read. Without them the parts land on
+    a plain grid. ``angle`` is optional and overrides the orientation rule, which otherwise
+    stands a two-terminal part with one end on ground upright, ground at the bottom, and
+    leaves everything else along the path it serves. Nets of a few pins are wired pin to pin
+    and labelled once; a net on more than four pins is treated as a rail and labelled at each
+    pin instead; ground ends on a GROUND symbol.
     A part ADS has no symbol for (a controller, a power stage) gets a generated rectangular
     symbol with its pins, listed in ``generated_symbols``: a placeholder for drawing and
     connectivity, never a model."""
     design.require_stage(project_dir, 2)
     comps = [Component(c["ref"], c.get("value", ""), dict(c.get("fields") or {}),
                        [Pin(**p) for p in c.get("pins") or []], c.get("model", ""),
-                       c.get("x"), c.get("y"), float(c.get("angle") or 0.0)) for c in components]
+                       c.get("x"), c.get("y"),
+                       None if c.get("angle") is None else float(c["angle"]))
+             for c in components]
     missing = sorted(c.ref for c in comps if not c.fields.get("MPN"))
     out = open_backend(project_dir).build_schematic(comps, [tuple(x) for x in connections])
     return out | {"without_mpn": missing, "next": design.status(project_dir)["next"]}
