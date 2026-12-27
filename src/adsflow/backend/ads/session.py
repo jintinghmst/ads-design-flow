@@ -201,10 +201,26 @@ class AdsBackend:
 
     def read_sheet(self, bench: str = "") -> dict:
         """Geometry of a drawn testbench sheet, for checking it is actually readable."""
-        cell = f"{self.cell}_adsflow_{bench}" if bench else f"{self.cell}_adsflow_tb"
-        return call_worker(self._req("read_sheet", cell=cell))
+        lib, cell = self._cell_library(bench)
+        return call_worker(self._req("read_sheet", cell=cell, library=lib))
 
     # ── simulation ──
+    # Cells a person is meant to open. Everything else this backend generates -- the
+    # verification testbench, the switch bench, the half-time-step copy the convergence
+    # gate makes of every run, the scratch cell used to interrogate ADS -- is machinery,
+    # and machinery does not belong in the library next to the deliverables. Six cells
+    # with nothing to tell them apart is how a stale open-loop testbench came to be opened
+    # and read as the simulation model.
+    DELIVERABLE_BENCHES = {"simsheet"}
+
+    def _cell_library(self, bench: str) -> tuple:
+        """(library, cell) for a bench: deliverables in the project library, work in its
+        own, created on demand."""
+        cell = f"{self.cell}_adsflow_{bench}" if bench else f"{self.cell}_adsflow_tb"
+        if bench in self.DELIVERABLE_BENCHES:
+            return self.library, cell
+        return f"{self.library}_work", cell
+
     # What each generated sheet is for, keyed by its bench name. A sheet that does not
     # say which kind it is cannot be told apart from one that has superseded it.
     PURPOSE = {
@@ -226,9 +242,9 @@ class AdsBackend:
         ADS holds while someone has that sheet open."""
         circuit.check()
         placed, tran = render(circuit)
-        cell = f"{self.cell}_adsflow_{bench}" if bench else f"{self.cell}_adsflow_tb"
+        lib, cell = self._cell_library(bench)
         sub = f"ads_{bench}" if bench else "ads_transient"
-        res = call_worker(self._req("transient", cell=cell, placed=placed, tran=tran,
+        res = call_worker(self._req("transient", cell=cell, library=lib, placed=placed, tran=tran,
                                     sections=sections or {}, section_order=section_order or [],
                                     section_row2=section_row2 or [],
                                     note=note or [],
