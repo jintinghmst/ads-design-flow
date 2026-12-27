@@ -202,7 +202,8 @@ class AdsBackend:
     def read_sheet(self, bench: str = "") -> dict:
         """Geometry of a drawn testbench sheet, for checking it is actually readable."""
         lib, cell = self._cell_library(bench)
-        return call_worker(self._req("read_sheet", cell=cell, library=lib))
+        return call_worker(self._req("read_sheet", cell=cell, library=lib,
+                                     workspace=str(self._workspace_for(lib))))
 
     # ── simulation ──
     # Cells a person is meant to open. Everything else this backend generates -- the
@@ -220,6 +221,21 @@ class AdsBackend:
         if bench in self.DELIVERABLE_BENCHES:
             return self.library, cell
         return f"{self.library}_work", cell
+
+    def _workspace_for(self, library: str) -> Path:
+        """Where a library lives. The work library gets a workspace of its own, beside the
+        project's rather than inside it.
+
+        Putting the machinery in a separate *library* was not enough: ADS's Folder View lists
+        every library registered in the workspace's lib.defs, so the testbench cells went on
+        appearing next to the deliverables however they were named, and the owner of the
+        project kept finding testbenches where they expected a schematic and a simulation
+        model. A workspace ADS is never asked to open is the only place they stay out of
+        sight. Nothing reads these cells back except read_sheet, which asks for them by
+        library, so the split costs nothing: the worker opens a workspace per call anyway."""
+        if library == self.library:
+            return self.workspace
+        return self.workspace.parent / f"{self.workspace.name}_machinery"
 
     # What each generated sheet is for, keyed by its bench name. A sheet that does not
     # say which kind it is cannot be told apart from one that has superseded it.
@@ -245,6 +261,7 @@ class AdsBackend:
         lib, cell = self._cell_library(bench)
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, library=lib, placed=placed, tran=tran,
+                                    workspace=str(self._workspace_for(lib)),
                                     sections=sections or {}, section_order=section_order or [],
                                     section_row2=section_row2 or [],
                                     note=note or [],

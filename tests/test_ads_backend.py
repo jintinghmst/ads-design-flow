@@ -191,3 +191,30 @@ def test_capacitor_banks_end_at_ground_through_their_esr():
     assert isinstance(els["LIN0"], ck_mod.L) and els["LIN0"].n2 == els["RIN0"].n1
     assert isinstance(els["CIN0"], ck_mod.C) and els["CIN0"].n1 == "vin"
     assert els["CIN0"].n2 == els["LIN0"].n1 and els["CIN0"].ic_v == 12.0
+
+
+def test_machinery_lands_in_its_own_workspace(tmp_path):
+    """Machinery must not be registered in the workspace ADS opens.
+
+    Naming the cells apart and giving them their own library both failed to keep them out
+    of sight: ADS's Folder View lists every library in the workspace's lib.defs, so the
+    testbenches kept appearing beside the deliverables. The deliverable's workspace is the
+    thing that has to stay clean, so that is what this asserts."""
+    be = AdsBackend(_project(tmp_path))
+    deliverable_lib, deliverable_cell = be._cell_library("simsheet")
+    work_lib, work_cell = be._cell_library("")
+
+    assert deliverable_lib == be.library
+    assert be._workspace_for(deliverable_lib) == be.workspace
+
+    assert work_lib != be.library
+    work_ws = be._workspace_for(work_lib)
+    assert work_ws != be.workspace
+    # beside the project's workspace, not inside it: a child folder is still part of the
+    # workspace tree the owner browses
+    assert be.workspace not in work_ws.parents
+    assert work_ws.parent == be.workspace.parent
+
+    for bench in ("", "switchcheck", "probe"):
+        lib, _ = be._cell_library(bench)
+        assert be._workspace_for(lib) == work_ws, f"{bench!r} escaped the machinery workspace"
