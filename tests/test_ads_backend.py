@@ -288,7 +288,9 @@ def test_the_review_loop_draws_checks_and_renders_without_simulating(tmp_path):
     b = open_backend(_project(tmp_path))
     rep = sheetreview.review(b, ss.SheetDesign(), tmp_path / "review")
     assert rep["verdict"] == "readable", rep["verdict"]
-    assert rep["parts"] == 125 and rep["repeat_alignment"]["repeat_parts_unaligned"] == []
+    # 125 parts drawn as 38: the driver and the controller are cells (see the next test)
+    assert rep["parts"] == 38 and rep["repeat_alignment"]["repeat_parts_unaligned"] == []
+    assert set(rep["subsheets"]) == {"driver", "controller"}
     assert (tmp_path / "review" / "simsheet.png").is_file()
     assert (tmp_path / "review" / "simsheet_review.json").is_file()
     assert not (tmp_path / "review" / "ads_simsheet").exists()      # no simulation output
