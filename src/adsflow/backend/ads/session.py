@@ -218,7 +218,8 @@ class AdsBackend:
 
     def transient(self, circuit: ck.Circuit, out_dir: Path, bench: str = "",
                   sections: dict | None = None, section_order: list | None = None,
-                  note: list | None = None, purpose: str | None = None) -> dict:
+                  note: list | None = None, purpose: str | None = None,
+                  section_row2: list | None = None) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
@@ -229,6 +230,7 @@ class AdsBackend:
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, placed=placed, tran=tran,
                                     sections=sections or {}, section_order=section_order or [],
+                                    section_row2=section_row2 or [],
                                     note=note or [],
                                     purpose=purpose or self.PURPOSE.get(bench, ""),
                                     out_dir=str(Path(out_dir) / sub)))

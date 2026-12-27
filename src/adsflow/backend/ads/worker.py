@@ -975,7 +975,8 @@ SEC_PAD = 2.2           # mm of clear space between a frame and the parts inside
 SEC_GAP = 6.0           # mm between one frame and the next
 
 
-def _section_plan(names: list, sections: dict, order: list, measure=None) -> tuple:
+def _section_plan(names: list, sections: dict, order: list, measure=None,
+                  row2: list | None = None) -> tuple:
     """Lay the sheet out one FRAME per section, left to right in ``order``.
 
     Section membership is decided by whoever built the circuit and arrives with the
@@ -987,35 +988,45 @@ def _section_plan(names: list, sections: dict, order: list, measure=None) -> tup
     groups: dict = {}
     for n in names:
         groups.setdefault(sections.get(n, "Unassigned"), []).append(n)
-    titles = [t for t in order if t in groups]
-    titles += [t for t in sorted(groups) if t not in titles]
-    pos, frames, x = {}, [], 0.0
-    for title in titles:
-        members = groups[title]
-        n = len(members)
+    row2 = list(row2 or [])
+    first = [t for t in order if t in groups and t not in row2]
+    second = [t for t in row2 if t in groups]
+    second += [t for t in sorted(groups) if t not in first and t not in second]
+    pos, frames = {}, []
+    # the power path across the top, feedback and housekeeping on a second row beneath it
+    for row_titles, y_base in ((first, 0.0), (second, None)):
+        if y_base is None:
+            lowest = min((f[2] for f in frames), default=0.0)
+            y_base = lowest - TB_ROW_H * 2
+        x = 0.0
+        for title in row_titles:
+            members = groups[title]
+            n = len(members)
         # Shape each block roughly square instead of stacking it fourteen deep. Rendering
         # the sheet and looking at it showed every section as a 1:8 ribbon of parts -- it
         # passed every geometric check and still read as a parts bin, because nothing
         # about a column of twenty-seven boxes says "converter". A cell is TB_SUB_W wide
         # and TB_ROW_H tall, so rows*TB_ROW_H == cols*TB_SUB_W gives the square.
-        rows = max(1, min(TB_MAX_ROWS, round(math.sqrt(n * TB_SUB_W / TB_ROW_H)) or 1))
-        cols = (n + rows - 1) // rows
+            rows = max(1, min(TB_MAX_ROWS, round(math.sqrt(n * TB_SUB_W / TB_ROW_H)) or 1))
+            cols = (n + rows - 1) // rows
         # Filled across then down, so a part's neighbour is the next one along the signal
         # path rather than the next one that happened to be added.
-        for i, nm in enumerate(members):
-            pos[nm] = (x + (i % cols) * TB_SUB_W, -(i // cols) * TB_ROW_H)
-        width = (cols - 1) * TB_SUB_W
+            for i, nm in enumerate(members):
+                pos[nm] = (x + (i % cols) * TB_SUB_W,
+                           y_base - (i // cols) * TB_ROW_H)
+            width = (cols - 1) * TB_SUB_W
         # A frame narrower than its own title puts that title across its neighbour's, which
         # is the "text stacked on top of each other" this layout exists to stop. A section
         # of four parts is one column wide and "Auxiliary Power" is far wider than that, so
         # the frame is widened to hold its label rather than the label left to overflow.
-        if measure is not None:
-            need = measure(title) + 2 * SEC_PAD
-            width = max(width, need - 2 * SEC_PAD)
-        used_rows = (n + cols - 1) // cols
-        frames.append((title, x - SEC_PAD, -(used_rows - 1) * TB_ROW_H - SEC_PAD,
-                       x + width + SEC_PAD, SEC_PAD))
-        x += width + TB_SUB_W + SEC_GAP
+            if measure is not None:
+                need = measure(title) + 2 * SEC_PAD
+                width = max(width, need - 2 * SEC_PAD)
+            used_rows = (n + cols - 1) // cols
+            frames.append((title, x - SEC_PAD,
+                           y_base - (used_rows - 1) * TB_ROW_H - SEC_PAD,
+                           x + width + SEC_PAD, y_base + SEC_PAD))
+            x += width + TB_SUB_W + SEC_GAP
     return pos, frames
 
 
@@ -1080,7 +1091,8 @@ def transient(req: dict) -> dict:
             order = [t for _, t in TB_COLUMNS] + ["13. other"]
         pos, frames = _section_plan(
             names, sections, order,
-            measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT))
+            measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT),
+            row2=req.get("section_row2") or [])
         headings = []
         placed_insts = {}
         for e in req["placed"]:

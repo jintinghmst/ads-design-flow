@@ -25,8 +25,17 @@ from . import adscot as ac
 from . import circuit as ck
 from .loadprofile import LoadProfile
 
-SECTION_ORDER = ["Input", "Phase 1", "Phase 2", "Control", "Output and Load",
-                 "Auxiliary Power", "Device models"]
+# Left to right along the power path, which is the convention every schematic reader
+# expects: input on the left, output on the right. Control is NOT on this row -- it is
+# feedback, it runs right-to-left, and putting it between the phases and the output cut
+# the power path in half and dragged the feedback across the whole sheet.
+SECTION_ORDER = ["Input", "Phase 1", "Phase 2", "Output and Load"]
+
+# Drawn underneath, in the same left-to-right order. Feedback and housekeeping belong
+# below the power they serve, the way higher voltages sit above lower ones.
+SECTION_ROW2 = ["Control", "Auxiliary Power", "Device models"]
+
+ALL_SECTIONS = SECTION_ORDER + SECTION_ROW2
 
 LABEL = "generic model, not MP2888A"
 

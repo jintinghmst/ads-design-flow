@@ -15,9 +15,13 @@ def test_every_part_belongs_to_exactly_one_labelled_section():
     """
     sh = ss.build(ss.SheetDesign(), 1200e-6)
     assert sh.unassigned() == []
-    assert set(sh.section.values()) <= set(ss.SECTION_ORDER)
-    for title in ss.SECTION_ORDER:
+    # SECTION_ORDER is now only the power path; the rest are drawn on a second row below
+    assert set(sh.section.values()) <= set(ss.ALL_SECTIONS)
+    for title in ss.ALL_SECTIONS:
         assert sh.members(title), f"{title} has no parts"
+    # the power path reads left to right, and control is NOT part of it -- it is feedback
+    assert ss.SECTION_ORDER == ["Input", "Phase 1", "Phase 2", "Output and Load"]
+    assert "Control" in ss.SECTION_ROW2
     sh.circuit.check()           # and no name is used twice
 
 
