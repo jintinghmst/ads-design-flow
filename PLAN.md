@@ -202,9 +202,38 @@ passed, so the feature was half-built and looked finished"); it was fixed in the
 and never at the call site. `simcases.run_case` now passes the second row, the roles and
 the repeats, and a test asserts the call site keeps doing so.
 
-**1.5 Hierarchy.** 144 parts on one flat sheet may be past what any placement can rescue.
-Sub-sheets per section with a top-level block diagram. This is a judgement call about the
-deliverable, not a technical one, and needs the user's decision.
+**1.5 Hierarchy. DECIDED, AND THE DRIVER IS DONE.** The owner chose it: the circuits every
+reference draws as one IC are drawn as their own cells and instantiated. A probe first
+(`probe_hier.py`, recorded in `docs/ads-verification.md`): a schematic takes hierarchy
+pins with the four calls the symbol generator already uses, a cell placed twice netlists as
+`define ... end` with two instances, simulates, and reads back -- headless, on ADS 2026.
+
+What is simulated does not change. The flat circuit keeps every copy's parts; the
+hierarchy is how they are DRAWN. `simsheet.SubSheet` declares a cell -- the reference
+phase, built with an EMPTY index so its part names are the roles and its nets `pwm`, `gh`,
+`gl` are the symbol's pins -- and `Sheet.place_sub` hides each copy's parts behind one
+instance, reading the port map off the parts pin for pin. `Sheet.check_subs` refuses a
+declaration whose ports are not exactly the nets that cross the boundary, at build time,
+rather than drawing a cell with a net floating. The worker builds each cell before the
+sheet above measures its symbol; the review loop judges every sheet, the cells included.
+
+Measured on ADS 2026: the sheet above goes from 125 parts to 87 with the gate driver as
+one cell placed once per phase; readable, both legs 8 of 8 aligned (seven power parts and
+the instance); the netlist defines the cell and instantiates it twice; and the final output
+voltage of the hierarchical drawing equals the flat one's to one part in 10^9, which is the
+test that it is the same converter. Wire segments on the sheet above 246 -> 169, and the
+nets the router had to label rather than wire 30 -> 18: taking forty parts off the sheet
+made it easier to wire, not harder. The driver cell itself: 20 parts, readable.
+
+Two things the first drawing got wrong, both measured and fixed: a cell's symbol was
+generated before the library was open (the probe made the same mistake first), and the
+instances stood a unit outside their frames because `inst.bbox` is a generated symbol's
+BODY and its leads reach a unit past it -- the clusters now size every slot from the box
+and the pins together, which is also what lets a 5-pin controller symbol sit in a frame.
+
+**Next: the controller as one cell**, ports `vic`, `sw1`, `vout`, `pwm1`, `pwm2` (and the
+two `lx` nets when rotation is on). That takes the sheet above to 38 parts, which is the
+scale of `good2`'s main sheet.
 
 **1.6 The render-and-critique loop. DONE.** `core/sheetreview.review` is the loop as one
 call: draw the sheet without simulating it (a `draw_only` path in the worker: seconds, where

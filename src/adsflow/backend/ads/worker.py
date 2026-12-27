@@ -448,19 +448,28 @@ def _pin_geometry(req: dict, models: list) -> dict:
     _library(scratch, de.active_workspace())
     design = _design(scratch, "schematic", REPLACE, create=True)
     out: dict = {}
+    boxes: dict = {}
     with de.db.Transaction(design) as tr:
         design.clear_design()
         for i, model in enumerate(sorted({m for m in models if m})):
             lib, _, cell = model.partition(":")
-            at = (i * 8.0, 0.0)
+            at = (i * 12.0, 0.0)
             try:
                 inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), at, angle=0)
             except Exception:
                 continue                      # a symbol that will not place is build's problem
             out[model] = {k: (x - at[0], y - at[1]) for k, (x, y) in _pin_points(inst).items()}
+            # and how far the symbol reaches from its origin: a unit for R, L and C, several
+            # units each way for a generated symbol, which the clusters have to make room for
+            try:
+                b = inst.bbox
+                boxes[model] = (float(b.x1) - at[0], float(b.y1) - at[1],
+                                float(b.x2) - at[0], float(b.y2) - at[1])
+            except Exception:
+                pass
         tr.commit()
     design.save_design()
-    return out
+    return out, boxes
 
 
 def _draw_nets(design, components: list[dict], placed: dict) -> dict:
@@ -733,7 +742,7 @@ def build_schematic(req: dict) -> dict:
         generated.append({"ref": c["ref"], "asked_for": f"{lib}:{cell}", "generated": c["model"]})
     # after the symbol substitution above, so a generated symbol is measured and not the
     # cell that was asked for and did not exist
-    geom = _pin_geometry(req, [c["model"] for c in req["components"]])
+    geom, _ = _pin_geometry(req, [c["model"] for c in req["components"]])
     design = _design(req, "schematic", REPLACE, create=True)
     placed = {}
     with de.db.Transaction(design) as tr:
@@ -1376,28 +1385,61 @@ def _rail_block(lay: dict, parts: dict, geom: dict) -> tuple:
     return pos, angles, x, -lowest
 
 
-def _cluster_block(members: list, groups: dict, index: dict) -> tuple:
+def _cluster_block(members: list, groups: dict, index: dict, parts: dict | None = None,
+                   geom: dict | None = None, boxes: dict | None = None) -> tuple:
     """The clusters of a section's remaining parts: (pos, width, depth), origin top-left.
 
     One cluster per declared group, in the order the builder added them; a row for three
     parts or fewer, a near-square block otherwise; CLUSTER_GAP between clusters and a new
     row of them past MAX_ROW_W. The whitespace is between the groups, which is the thing
     a uniform grid cannot express.
+
+    Each slot is sized for the part in it. A two-pin part is a unit long; a generated
+    symbol -- a cell's instance on the sheet above -- reaches several units each way from
+    its origin, and a slot sized for the first put the second through its frame.
     """
+    parts, geom, boxes = parts or {}, geom or {}, boxes or {}
+
+    def extent(name):
+        """(left, right, up, down): how far the symbol reaches from its origin.
+
+        The union of the measured box and the pins, plus a margin. The box alone is the
+        body: for a generated symbol the leads and pin figures reach a unit past it on
+        each side, and the first instance placed by the box alone stood that unit outside
+        its frame. The margin is for the title drawn above the body.
+        """
+        model = (parts.get(name) or {}).get("model", "")
+        pts = list((geom.get(model) or {}).values())
+        if model in boxes:
+            bx0, by0, bx1, by1 = boxes[model]
+            pts += [(bx0, by0), (bx1, by1)]
+        if not pts:
+            pts = [(0.0, 0.0), (1.0, 0.0)]
+        x0, x1 = min(q[0] for q in pts), max(q[0] for q in pts)
+        y0, y1 = min(q[1] for q in pts), max(q[1] for q in pts)
+        m = 0.5
+        return max(0.0, -x0) + m, max(0.0, x1) + m, max(0.0, y1) + m, max(0.0, -y0) + m
+
     by_group: dict = {}
     for n in members:
         by_group.setdefault(groups.get(n, "ungrouped"), []).append(n)
     blocks = sorted(by_group.items(), key=lambda kv: min(index[n] for n in kv[1]))
     pos, x, y, row_h, width = {}, 0.0, 0.0, 0.0, 0.0
     for _, names in blocks:
+        ext = {n: extent(n) for n in names}
+        # a part turned upright at placement is a unit tall, so a unit is the floor
+        wide = max(1.0, max(l + r for l, r, _, _ in ext.values()))
+        tall = max(1.0, max(u + d for _, _, u, d in ext.values()))
+        cw, ch = max(CLUSTER_PITCH, wide + 1.0), max(CLUSTER_PITCH, tall + 1.0)
         n = len(names)
         cols = n if n <= 3 else math.ceil(math.sqrt(n))
         rows = math.ceil(n / cols)
-        w, h = (cols - 1) * CLUSTER_PITCH + 1.0, (rows - 1) * CLUSTER_PITCH + 1.0
+        w, h = (cols - 1) * cw + wide, (rows - 1) * ch + tall
         if x > 0 and x + w > MAX_ROW_W:
             x, y, row_h = 0.0, y - row_h - BAND_GAP, 0.0
         for i, name in enumerate(names):
-            pos[name] = (x + (i % cols) * CLUSTER_PITCH, y - (i // cols) * CLUSTER_PITCH)
+            left, _, up, _ = ext[name]
+            pos[name] = (x + (i % cols) * cw + left, y - (i // cols) * ch - up)
         x += w + CLUSTER_GAP
         width = max(width, x - CLUSTER_GAP)
         row_h = max(row_h, h)
@@ -1405,7 +1447,8 @@ def _cluster_block(members: list, groups: dict, index: dict) -> tuple:
 
 
 def _arrange(names: list, sections: dict, order: list, row2: list, placed: list,
-             geom: dict, layout: dict, groups: dict, measure=None) -> tuple:
+             geom: dict, layout: dict, groups: dict, measure=None,
+             boxes: dict | None = None) -> tuple:
     """Lay the sheet out one frame per section, the rail of each power section across the
     top of its frame and its clusters beneath, the sections in two rows as _section_plan
     puts them. Returns ({name: (x, y)}, [(title, x0, y0, x1, y1)], {name: angle}); the
@@ -1434,7 +1477,7 @@ def _arrange(names: list, sections: dict, order: list, row2: list, placed: list,
                 block, block_angles, w, depth = _rail_block(lay, parts, geom)
             rest = [n for n in members if n not in block]
             if rest:
-                cpos, cw, cd = _cluster_block(rest, groups, index)
+                cpos, cw, cd = _cluster_block(rest, groups, index, parts, geom, boxes)
                 drop = depth + BAND_GAP if block else 0.0
                 for n, (cx, cy) in cpos.items():
                     block[n] = (cx, cy - drop)
@@ -1489,6 +1532,72 @@ def _tb_plan(names: list) -> tuple:
     return pos, headings
 
 
+def _build_subcell(req: dict, sc: dict) -> dict:
+    """One sub-sheet as its own cell: a generated symbol whose pins are the ports, and a
+    schematic of the reference copy's parts with a hierarchy pin on every port net.
+
+    The schematic is laid out and wired exactly as the sheet above is -- clusters by the
+    builder's groups, nets by _draw_nets -- and then each port gets a pin figure on a
+    short wire labelled with the port's name, at the frame's left edge where it touches
+    nothing. The label is what joins it to the net: ADS joins same-named labels as it
+    joins touching wires, which is how the rails on every sheet already connect. Confirmed
+    on ADS 2026: the netlist defines the cell with those ports and a signal driven through
+    an instance comes out the other side.
+    """
+    de, db_uu = _de()
+    _library(req, _workspace(req))        # nothing can be created in a library not yet open
+    pins = {str(i + 1): p for i, p in enumerate(sc["ports"])}
+    _generate_symbol(req, sc["cell"], pins, pins)          # the sheet above places this
+    geom, boxes = _pin_geometry(req, [e["model"] for e in sc["placed"]])
+    design = _design({**req, "cell": sc["cell"]}, "schematic", REPLACE, create=True)
+    with de.db.Transaction(design) as tr:
+        design.clear_design()
+        names = [e["name"] for e in sc["placed"]]
+        measure = lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT)
+        pos, frames, angles = _arrange(names, sc["sections"], sc["order"], [], sc["placed"],
+                                       geom, {}, sc["groups"], measure=measure, boxes=boxes)
+        placed_insts = {}
+        for e in sc["placed"]:
+            lib, cell = e["model"].split(":", 1)
+            x, y = pos[e["name"]]
+            angle = angles.get(e["name"])
+            if angle is None:
+                angle = _angle_for(e.get("orient"), geom.get(e["model"]) or {})
+            inst = design.add_instance(db_uu.LCVName(lib, cell, "symbol"), (x, y),
+                                       name=e["name"], angle=angle)
+            for p, v in e["params"].items():
+                _set_param(inst, p, v)
+            placed_insts[e["name"]] = inst
+        drawn = _draw_nets(design, [{"ref": e["name"], "pins": e["pins"]} for e in sc["placed"]],
+                           placed_insts)
+        x0 = min(f[1] for f in frames) - 4.0
+        y_top = max(f[4] for f in frames)
+        for i, port in enumerate(sc["ports"]):
+            y = y_top - 1.0 - i * 2.0
+            wire = design.add_wire([(x0, y), (x0 + 1.5, y)])
+            wire.add_wire_label(port)
+            fig = design.add_pin_fig_for_term_type(de.db.TermType.INPUT_OUTPUT, (x0, y))
+            net = design.find_or_add_net(port)
+            term = db_uu.ScalarTerm(net, port, de.db.TermType.INPUT_OUTPUT, number=i + 1)
+            design.add_pin(term, fig)
+        layer = db_uu.LayerId(ADS_DEVICE_LAYER)
+        for title, fx0, fy0, fx1, fy1 in frames:
+            design.add_rectangle(layer, (fx0, fy0), (fx1, fy1))
+            design.add_text(layer, title, (fx0, fy1 + 0.6), SYMBOL_FONT, TB_FONT_H * 1.4,
+                            db_uu.TextAlignment.LOWER_LEFT)
+        import datetime as _dt
+        stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        banner = [f"{sc['cell']}   --   generated {stamp} by adsflow.", sc.get("purpose") or "",
+                  "Pins: " + ", ".join(f"{n} {p}" for n, p in pins.items())]
+        note_y = y_top + SEC_PAD + TB_FONT_H * 1.4 + 3.0
+        for i, line in enumerate(banner):
+            design.add_text(layer, line or " ", (x0, note_y + (len(banner) - 1 - i) * (TB_FONT_H + 0.6)),
+                            SYMBOL_FONT, TB_FONT_H, db_uu.TextAlignment.LOWER_LEFT)
+        tr.commit()
+    design.save_design()
+    return {"cell": sc["cell"], "parts": len(sc["placed"]), "ports": list(sc["ports"])} | drawn
+
+
 def transient(req: dict) -> dict:
     """req: workspace, library, cell (the testbench cell), placed [{kind, name, model, pins, params}],
     tran {name, params}, out_dir. Builds the testbench schematic, generates its netlist, runs the
@@ -1497,10 +1606,13 @@ def transient(req: dict) -> dict:
     de, db_uu = _de()
     from keysight.edatoolbox import ads
     import keysight.ads.dataset as dataset
+    # The cells drawn apart come first: the sheet above places their symbols, so they
+    # have to exist before its geometry is measured.
+    subreports = [_build_subcell(req, sc) for sc in (req.get("subcells") or [])]
     # Measured before the sheet's own design is opened: the probe writes a scratch cell,
     # and opening a second design inside this one's transaction is not something the API
     # is documented to allow.
-    geom = _pin_geometry(req, [e["model"] for e in req["placed"]])
+    geom, boxes = _pin_geometry(req, [e["model"] for e in req["placed"]])
     design = _design(req, "schematic", REPLACE, create=True)
     with de.db.Transaction(design) as tr:
         design.clear_design()
@@ -1523,7 +1635,7 @@ def transient(req: dict) -> dict:
             # rail -- so the repeats match by construction and are only measured.
             pos, frames, angles = _arrange(names, sections, order,
                                            req.get("section_row2") or [], req["placed"],
-                                           geom, layout, groups, measure=measure)
+                                           geom, layout, groups, measure=measure, boxes=boxes)
             by_section: dict = {}
             for n in pos:
                 by_section.setdefault(sections.get(n, ""), []).append(n)
@@ -1610,7 +1722,8 @@ def transient(req: dict) -> dict:
         # loop's path (core/sheetreview.py): drawing takes seconds and the simulation
         # minutes, and looking at the sheet does not need the second.
         return {"drawn": drawn, "aligned": aligned, "cell": req["cell"],
-                "library": req["library"], "workspace": req["workspace"]}
+                "library": req["library"], "workspace": req["workspace"],
+                "subcells": subreports}
     out = Path(req["out_dir"])
     out.mkdir(parents=True, exist_ok=True)
     netlist = design.generate_netlist()
@@ -1622,7 +1735,7 @@ def transient(req: dict) -> dict:
     path = out / f"{req['cell']}.npz"
     np.savez(path, **arrays)
     return {"npz": str(path), "netlist": str(out / f"{req['cell']}.net"),
-            "columns": list(arrays), "aligned": aligned}
+            "columns": list(arrays), "aligned": aligned, "subcells": subreports}
 
 
 def doctor(req: dict) -> dict:

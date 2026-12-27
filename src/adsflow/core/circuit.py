@@ -219,6 +219,15 @@ Element = (R | L | C | VDC | VPulse | Diode | Switch | Comparator | Integrator |
            | Limiter | IPWL | SDD2)
 
 
+# the fields an element names its nodes by; a switch's control return is implicit ground
+NODE_FIELDS = ("n1", "n2", "n3", "n4", "ctrl", "anode", "cathode", "n_in", "n_out")
+
+
+def nodes_of(e) -> dict[str, str]:
+    """Every node an element connects to, by the field that names it."""
+    return {f: getattr(e, f) for f in NODE_FIELDS if isinstance(getattr(e, f, None), str)}
+
+
 @dataclass
 class Circuit:
     title: str

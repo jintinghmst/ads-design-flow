@@ -27,16 +27,17 @@ from . import simsheet as ss
 from .circuit import SimulationUnavailable
 
 
-def assess(geom: dict, sh: ss.Sheet, placed: list[dict], aligned: dict | None = None) -> dict:
+def assess(geom: dict, placed: list[dict], sections: dict, groups: dict,
+           spine: dict | None = None, aligned: dict | None = None) -> dict:
     """Every check the project has for a drawn sheet, against ``geom`` as read back.
 
     ``placed`` is the circuit as rendered for the backend (names, kinds, pins), from which
     the arrangement and the orientation intent are derived exactly as the backend derived
     them; the checks then compare the drawing with that, not the drawing with itself.
     """
-    layout = arrangement.plan(placed, sh.spine, sh.section)
+    layout = arrangement.plan(placed, spine or {}, sections)
     intent = orient.plan(placed, layout)
-    rep = ss.readability(geom, sh.section, intent, layout, sh.group)
+    rep = ss.readability(geom, sections, intent, layout, groups)
     rep["repeat_alignment"] = aligned or {}
     rep["wire_segments"] = len(geom.get("wires") or [])
     rep["labels_on_top_of_each_other"] = rep.get("labels_on_top_of_each_other") or []
@@ -68,12 +69,27 @@ def review(backend, d: ss.SheetDesign, out_dir: str | Path, bench: str = "simshe
     sh = ss.build(d, tstop_s)
     drawn = backend.draw(sh.circuit, bench=bench, sections=sh.section,
                          section_order=ss.SECTION_ORDER, section_row2=ss.SECTION_ROW2,
-                         roles=sh.role, repeats=sh.repeat, groups=sh.group, spine=sh.spine)
+                         roles=sh.role, repeats=sh.repeat, groups=sh.group, spine=sh.spine,
+                         subs=list(sh.sub.values()), hidden=sh.hidden)
     geom = backend.read_sheet(bench)
-    rep = assess(geom, sh, drawn["placed"], drawn.get("aligned"))
-    rep["drawn"] = {k: v for k, v in drawn.items() if k not in ("placed", "aligned")}
+    rep = assess(geom, drawn["placed"], drawn.get("sections") or sh.section,
+                 drawn.get("groups") or sh.group, sh.spine, drawn.get("aligned"))
+    rep["drawn"] = {k: v for k, v in drawn.items()
+                    if k not in ("placed", "aligned", "subcells", "sections", "groups")}
     rep["picture"] = str(sheetview.render(geom, out / f"{bench}.png",
                                           title or f"{bench}: {rep['verdict']}"))
+    # the cells drawn apart are sheets too, and each is judged as the sheet above is;
+    # a cell nobody can read is the same complaint moved one level down
+    rep["subsheets"] = {}
+    for sc in drawn.get("subcells") or []:
+        g = backend.read_sheet(bench, sub=sc["sub"])
+        r = assess(g, sc["placed"], sc["sections"], sc["groups"])
+        r["picture"] = str(sheetview.render(g, out / f"{bench}_{sc['sub']}.png",
+                                            f"{sc['sub']}: {r['verdict']}"))
+        rep["subsheets"][sc["sub"]] = r
+        if not r["readable"]:
+            rep["readable"] = False
+            rep["verdict"] = f"{rep['verdict']}; {sc['sub']}: {r['verdict']}"
     rep["review"] = str(out / f"{bench}_review.json")
     Path(rep["review"]).write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
     return rep

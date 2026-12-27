@@ -292,3 +292,28 @@ def test_the_review_loop_draws_checks_and_renders_without_simulating(tmp_path):
     assert (tmp_path / "review" / "simsheet.png").is_file()
     assert (tmp_path / "review" / "simsheet_review.json").is_file()
     assert not (tmp_path / "review" / "ads_simsheet").exists()      # no simulation output
+
+
+@pytest.mark.ads
+def test_the_driver_is_drawn_once_and_instantiated_per_phase(tmp_path):
+    """Hierarchy end to end: the gate driver as its own cell with hierarchy pins, placed
+    once per phase, netlisted as a subcircuit, simulated -- and the same converter as the
+    flat drawing. 'The same circuit' is a claim; the final output voltage of the two
+    drawings is the check."""
+    from pathlib import Path
+    from adsflow.core import sheetreview, simsheet as ss
+    b = open_backend(_project(tmp_path))
+    rep = sheetreview.review(b, ss.SheetDesign(), tmp_path / "review")
+    assert rep["verdict"] == "readable", rep["verdict"]
+    assert rep["parts"] == 87, rep["parts"]                    # 125 parts, 40 of them in 2 instances
+    assert rep["subsheets"]["driver"]["readable"], rep["subsheets"]["driver"]["verdict"]
+    sh = ss.build(ss.SheetDesign(), 2e-6)
+    kw = dict(sections=sh.section, section_order=ss.SECTION_ORDER, section_row2=ss.SECTION_ROW2,
+              roles=sh.role, repeats=sh.repeat, groups=sh.group, spine=sh.spine)
+    hier = b.transient(sh.circuit, tmp_path / "hier", bench="simsheet",
+                       subs=list(sh.sub.values()), hidden=sh.hidden, **kw)
+    netlist = Path(b.last_run["netlist"]).read_text(encoding="utf-8", errors="replace")
+    assert "define buck_adsflow_simsheet_driver" in netlist
+    assert netlist.count("buck_adsflow_simsheet_driver:DRV") == 2
+    flat = b.transient(sh.circuit, tmp_path / "flat", bench="simsheet", **kw)
+    assert float(hier["vout"][-1]) == pytest.approx(float(flat["vout"][-1]), rel=1e-9)

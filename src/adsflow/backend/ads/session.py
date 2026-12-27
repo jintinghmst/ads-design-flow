@@ -73,6 +73,7 @@ class AdsBackend:
     def __init__(self, project: Path):
         self.project = Path(project)
         self.last_sheet: dict = {}        # the last drawn sheet's repeat-alignment report
+        self.last_run: dict = {}          # the last simulation's netlist and dataset paths
         cfg = config(project)
         missing = [k for k in ("workspace", "library", "cell") if not cfg.get(k)]
         if missing:
@@ -215,9 +216,12 @@ class AdsBackend:
         note, purpose). Returns the worker's drawing report plus ``placed``."""
         return self.transient(circuit, None, bench, draw_only=True, **sheet)
 
-    def read_sheet(self, bench: str = "") -> dict:
-        """Geometry of a drawn testbench sheet, for checking it is actually readable."""
+    def read_sheet(self, bench: str = "", sub: str = "") -> dict:
+        """Geometry of a drawn testbench sheet, for checking it is actually readable.
+        ``sub`` names one of its sub-sheets, drawn as its own cell beside it."""
         lib, cell = self._cell_library(bench)
+        if sub:
+            cell = f"{cell}_{sub}"
         return call_worker(self._req("read_sheet", cell=cell, library=lib,
                                      workspace=str(self._workspace_for(lib))))
 
@@ -269,13 +273,20 @@ class AdsBackend:
                   note: list | None = None, purpose: str | None = None,
                   section_row2: list | None = None, roles: dict | None = None,
                   repeats: dict | None = None, groups: dict | None = None,
-                  spine: dict | None = None, draw_only: bool = False) -> dict:
+                  spine: dict | None = None, draw_only: bool = False,
+                  subs: list | None = None, hidden: dict | None = None) -> dict:
         """``bench`` names a separate testbench cell and results folder. A side experiment --
         the switch model on its own, a convergence sweep -- belongs in its own cell: it does
         not then overwrite the converter's testbench, and it does not queue behind the lock
         ADS holds while someone has that sheet open."""
         circuit.check()
         placed, tran = render(circuit)
+        lib, cell = self._cell_library(bench)
+        # the cells drawn apart, and the sheet above with each copy's parts replaced by
+        # one instance of its cell
+        cells, placed, sections, groups, roles = subcells(
+            circuit, placed, subs or [], hidden or {}, lib, cell,
+            sections or {}, groups or {}, roles or {})
         # the rail, chains and parallel parts of each power section, derived here from
         # the declared spine so the worker places them and readability() checks them
         # against the same plan
@@ -288,7 +299,6 @@ class AdsBackend:
             for e in placed:
                 o = intent.get(e["name"])
                 e["orient"] = o.as_json() if o else None
-        lib, cell = self._cell_library(bench)
         sub = f"ads_{bench}" if bench else "ads_transient"
         res = call_worker(self._req("transient", cell=cell, library=lib, placed=placed, tran=tran,
                                     workspace=str(self._workspace_for(lib)), probe=self._probe(),
@@ -296,7 +306,7 @@ class AdsBackend:
                                     section_row2=section_row2 or [],
                                     roles=roles or {}, repeats=repeats or {},
                                     groups=groups or {}, spine=spine or {}, layout=layout,
-                                    note=note or [],
+                                    subcells=cells, note=note or [],
                                     purpose=purpose or self.PURPOSE.get(bench, ""),
                                     out_dir=str(Path(out_dir) / sub) if out_dir is not None else "",
                                     draw_only=draw_only))
@@ -304,10 +314,14 @@ class AdsBackend:
         # of transient() is node arrays keyed by net name, and a report smuggled in there
         # would be indistinguishable from a net called "aligned".
         self.last_sheet = res.get("aligned") or {}
+        drawing = {"placed": placed, "sections": sections, "groups": groups,
+                   "subcells": [{"sub": c["sub"], "cell": c["cell"], "placed": c["placed"],
+                                 "sections": c["sections"], "groups": c["groups"]} for c in cells]}
         if draw_only:
             # the drawing report and the parts as rendered, which is what the review
             # needs to derive the layout and the intent it checks the drawing against
-            return res | {"placed": placed}
+            return res | drawing
+        self.last_run = {"netlist": res.get("netlist"), "npz": res.get("npz")}
         import numpy as np
         data = dict(np.load(res["npz"]))
         # ADS names a node column after its wire label ("VOUT"), a device column after the device
@@ -318,6 +332,50 @@ class AdsBackend:
             if k not in ("time", "tranorder"):
                 out[k.lower()] = v
         return out
+
+
+def subcells(circuit: ck.Circuit, placed: list[dict], subs: list, hidden: dict,
+             library: str, top_cell: str, sections: dict, groups: dict, roles: dict) -> tuple:
+    """The sub-sheets as the worker draws them, and the sheet above with each copy's parts
+    replaced by one instance of its cell.
+
+    The flat circuit is what is simulated and it is not touched; this decides what is
+    DRAWN where. A cell's schematic is the reference copy's parts, rendered as any circuit
+    is; its instances on the sheet above are pseudo-parts whose model is the generated
+    symbol and whose pins are the copy's nets in port order. Returns
+    (subcells, placed, sections, groups, roles) with the hidden parts taken out of the
+    last four and the instances put in.
+    """
+    if not subs:
+        return [], placed, sections, groups, roles
+    placed = [e for e in placed if e["name"] not in hidden]
+    sections, groups, roles = dict(sections), dict(groups), dict(roles)
+    for n in hidden:
+        sections.pop(n, None)
+        groups.pop(n, None)
+        roles.pop(n, None)
+    out = []
+    for sub in subs:
+        cell = f"{top_cell}_{sub.cell}"
+        # a model card inside the cell would define the model twice; only a cell whose
+        # parts use one carries it
+        models = [m for m in circuit.models
+                  if any(getattr(e, "model", None) == m.name for e in sub.parts)]
+        sub_placed, _ = render(ck.Circuit(sub.cell, list(sub.parts), models, circuit.tran))
+        names = [e["name"] for e in sub_placed]
+        out.append({"sub": sub.cell, "cell": cell, "purpose": sub.purpose, "placed": sub_placed,
+                    "ports": list(sub.ports), "sections": {n: sub.cell for n in names},
+                    "order": [sub.cell], "groups": dict(sub.group)})
+        for copy in sub.copies:
+            placed.append({"kind": "Sub", "name": copy.instance, "model": f"{library}:{cell}",
+                           "pins": {str(i + 1): copy.map[p] for i, p in enumerate(sub.ports)},
+                           "params": {}, "orient": None})
+            sections[copy.instance] = copy.section
+            if copy.group:
+                groups[copy.instance] = copy.group
+            if copy.role:
+                roles[copy.instance] = copy.role
+    return out, placed, sections, groups, roles
 
 
 def render(c: ck.Circuit) -> tuple[list[dict], dict]:

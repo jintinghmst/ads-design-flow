@@ -70,7 +70,7 @@ def test_the_arranged_sheet_is_judged_readable():
     sh, placed = _sheet()
     pos, frames, angles = _arranged(sh, placed)
     aligned = {"repeat_groups": 1, "repeat_parts_aligned": 27, "repeat_parts_unaligned": []}
-    rep = sr.assess(_geom_of(sh, placed, pos, angles, frames), sh, placed, aligned)
+    rep = sr.assess(_geom_of(sh, placed, pos, angles, frames), placed, sh.section, sh.group, sh.spine, aligned)
     assert rep["verdict"] == "readable", rep
     assert rep["parts_off_their_rail"] == [] and rep["sections_still_a_lattice"] == []
     assert rep["parts_drawn_the_wrong_way"] == []
@@ -83,7 +83,7 @@ def test_the_old_lattice_is_judged_not_readable_and_the_verdict_says_why():
     names = [e["name"] for e in placed]
     pos, frames = wk._section_plan(names, sh.section, ss.SECTION_ORDER, row2=ss.SECTION_ROW2)
     pos, aligned = wk._relax(pos, placed, sh.section, sh.role, sh.repeat)
-    rep = sr.assess(_geom_of(sh, placed, pos, {}, frames), sh, placed, aligned)
+    rep = sr.assess(_geom_of(sh, placed, pos, {}, frames), placed, sh.section, sh.group, sh.spine, aligned)
     assert rep["verdict"].startswith("not readable: ")
     assert "parts_off_their_rail" in rep["verdict"]
     assert "sections_still_a_lattice" in rep["verdict"]
@@ -101,7 +101,7 @@ def test_unaligned_repeats_make_the_sheet_not_readable():
     pos, frames, angles = _arranged(sh, placed)
     geom = _geom_of(sh, placed, pos, angles, frames)
     bad = {"repeat_groups": 1, "repeat_parts_aligned": 21, "repeat_parts_unaligned": ["RGH2A"] * 6}
-    rep = sr.assess(geom, sh, placed, bad)
+    rep = sr.assess(geom, placed, sh.section, sh.group, sh.spine, bad)
     assert not rep["readable"] and "repeat_parts_unaligned: 6" in rep["verdict"]
 
 

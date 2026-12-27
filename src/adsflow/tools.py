@@ -241,7 +241,11 @@ def review_sheet(project_dir: str, iteration: int | None = None) -> dict:
     keep = ("verdict", "readable", "picture", "review", "parts", "wire_segments", "repeat_alignment")
     lists = ("parts_outside_any_frame", "frames_that_overlap", "labels_on_top_of_each_other",
              "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice")
-    return {k: rep.get(k) for k in keep} | {"problems": {k: rep[k] for k in lists if rep.get(k)}}
+    return {k: rep.get(k) for k in keep} | {
+        "problems": {k: rep[k] for k in lists if rep.get(k)},
+        # the cells drawn apart are sheets too, each with its own picture and verdict
+        "subsheets": {c: {"verdict": r.get("verdict"), "picture": r.get("picture"), "parts": r.get("parts")}
+                      for c, r in (rep.get("subsheets") or {}).items()}}
 
 
 # ── layout (stage 4) ──

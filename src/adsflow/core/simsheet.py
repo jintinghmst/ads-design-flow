@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from . import adscot as ac
 from . import circuit as ck
 from .loadprofile import LoadProfile
+from .orient import is_ground
 
 # Left to right along the power path, which is the convention every schematic reader
 # expects: input on the left, output on the right. Control is NOT on this row -- it is
@@ -41,8 +42,40 @@ LABEL = "generic model, not MP2888A"
 
 
 # A phase index no real phase uses, for building a reference copy whose part names ARE the
-# roles. Nothing is simulated from it; only its names are read.
-ROLE_INDEX = 0
+# roles -- "RGHA" for RGH1A and RGH2A -- and whose nets are the names a cell's ports carry:
+# the reference's "pwm", "gh" and "gl" are the gate driver's pins. Nothing is simulated
+# from the reference directly; it is drawn, once, as the cell the copies instantiate.
+ROLE_INDEX = ""
+
+
+@dataclass
+class Copy:
+    """One placing of a sub-sheet's cell on the sheet above."""
+    instance: str                     # the instance's name on the sheet, "DRV1"
+    section: str                      # the section it is drawn in, "Phase 1"
+    members: list[str]                # this copy's parts in the flat circuit, drawn inside it
+    map: dict[str, str]               # port -> this copy's net
+    group: str = ""                   # the cluster the instance joins on the sheet above
+    role: str = ""                    # its role there, so repeated sections still align
+
+
+@dataclass
+class SubSheet:
+    """A circuit drawn as its own cell: one schematic, one generated symbol, and an
+    instance of it wherever a copy of the circuit sits on the sheet above.
+
+    What is simulated does not change. The flat circuit keeps every copy's parts, and the
+    hierarchy is how they are DRAWN: ADS netlists the cell once and instantiates it, which
+    is the same circuit. "Both phases use the same driver" then holds by instantiation,
+    not by construction plus a check -- and the 125-part sheet that no placement could
+    rescue (PLAN 1.5) loses the parts every reference draws as one controller IC.
+    """
+    cell: str                         # "driver"
+    purpose: str                      # what the cell is, on its banner
+    parts: list                       # the reference copy's elements: canonical names and nets
+    ports: list[str]                  # the nets that cross out, in symbol-pin order
+    group: dict = field(default_factory=dict)    # part -> cluster inside the cell
+    copies: list = field(default_factory=list)
 
 
 class Sheet:
@@ -70,6 +103,65 @@ class Sheet:
         # these lie along one line, left to right, and everything else hangs from it or
         # sits in a cluster below. Only the power sections have one.
         self.spine: dict[str, list[str]] = {}
+        # the cells drawn apart, and part name -> the instance it is drawn inside. A hidden
+        # part is still in the circuit and its section; it is just not on the sheet above.
+        self.sub: dict[str, SubSheet] = {}
+        self.hidden: dict[str, str] = {}
+
+    def declare_sub(self, sub: SubSheet) -> None:
+        if sub.cell in self.sub:
+            raise ValueError(f"sub-sheet {sub.cell} declared twice")
+        self.sub[sub.cell] = sub
+
+    def place_sub(self, cell: str, instance: str, section: str, members: list[str],
+                  group: str = "", role: str = "") -> Copy:
+        """Draw ``members`` (already added) as one instance of ``cell``.
+
+        The port map is read off the parts rather than declared: member i IS reference
+        part i, pin for pin, so every net the reference calls a port has exactly one name
+        in this copy, and a copy whose parts disagree about it is refused here.
+        """
+        sub = self.sub[cell]
+        by_name = {e.name: e for e in self.circuit.elements}
+        if len(members) != len(sub.parts):
+            raise ValueError(f"{cell} {instance}: {len(members)} parts for a cell of {len(sub.parts)}")
+        mapping: dict[str, str] = {}
+        for name, ref in zip(members, sub.parts):
+            e = by_name[name]
+            if type(e) is not type(ref):
+                raise ValueError(f"{cell} {instance}: {name} is a {type(e).__name__}, "
+                                 f"the cell's {ref.name} a {type(ref).__name__}")
+            mine = ck.nodes_of(e)
+            for field_, node in ck.nodes_of(ref).items():
+                if node in sub.ports and mapping.setdefault(node, mine[field_]) != mine[field_]:
+                    raise ValueError(f"{cell} {instance}: port {node} is {mapping[node]} "
+                                     f"on one part and {mine[field_]} on {name}")
+            self.hidden[name] = instance
+        missing = [p for p in sub.ports if p not in mapping]
+        if missing:
+            raise ValueError(f"{cell} {instance}: ports {missing} touch none of its parts")
+        copy = Copy(instance, section, list(members), mapping, group, role)
+        sub.copies.append(copy)
+        return copy
+
+    def check_subs(self) -> None:
+        """Every net that crosses a copy's boundary is one of its ports, and nothing else.
+
+        An undeclared crossing would be a net the symbol has no pin for -- the cell would
+        simulate with it floating -- and a declared port nothing crosses is the same fault
+        from the other side. Ground is global and crosses freely.
+        """
+        by_name = {e.name: e for e in self.circuit.elements}
+        for sub in self.sub.values():
+            for copy in sub.copies:
+                inside = set(copy.members)
+                nets_in = {n for m in copy.members for n in ck.nodes_of(by_name[m]).values()}
+                nets_out = {n for e in self.circuit.elements if e.name not in inside
+                            for n in ck.nodes_of(e).values()}
+                crossing = {n for n in nets_in & nets_out if not is_ground(n)}
+                if crossing != set(copy.map.values()):
+                    raise ValueError(f"{sub.cell} {copy.instance}: the nets crossing its boundary "
+                                     f"are {sorted(crossing)}, its ports {sorted(copy.map.values())}")
 
     def add(self, section: str, *elements, group: str | None = None) -> None:
         for e in elements:
@@ -133,9 +225,9 @@ class SheetDesign:
     share_tau_s: float = 25e-6
 
 
-def _phase(k: int, d: SheetDesign, groups: dict | None = None) -> tuple[list, list[str]]:
-    """One phase: its parts, and the names of the ones that carry the current, in order.
-    Both phases are this function, so they cannot drift apart."""
+def _phase(k, d: SheetDesign, groups: dict | None = None) -> tuple[list, list, list[str]]:
+    """One phase: its power stage, its gate driver, and the names of the parts that carry
+    the current, in order. Both phases are this function, so they cannot drift apart."""
     q = str(k)
     sw, lx, gh, gl = f"sw{q}", f"lx{q}", f"gh{q}", f"gl{q}"
     bridge = [
@@ -148,15 +240,14 @@ def _phase(k: int, d: SheetDesign, groups: dict | None = None) -> tuple[list, li
         ck.L(f"L{q}", sw, lx, d.l_h, ic_a=0.0),
         ck.R(f"RDCR{q}", lx, "vout", d.l_dcr_ohm),
     ]
-    ac.declare(groups, f"half-bridge {q}", bridge)
-    ac.declare(groups, f"inductor {q}", coil)
-    parts = (bridge + coil
-             + ac.dead_time(q, f"pwm{q}", f"ghl{q}", f"gll{q}", d.dead_s, groups)
-             + ac.gate_drive(f"DRVH{q}", f"ghl{q}", gh, d.edge_s, groups=groups)
-             + ac.gate_drive(f"DRVL{q}", f"gll{q}", gl, d.edge_s, groups=groups))
+    ac.declare(groups, f"half-bridge {q}".strip(), bridge)
+    ac.declare(groups, f"inductor {q}".strip(), coil)
+    driver = (ac.dead_time(q, f"pwm{q}", f"ghl{q}", f"gll{q}", d.dead_s, groups)
+              + ac.gate_drive(f"DRVH{q}", f"ghl{q}", gh, d.edge_s, groups=groups)
+              + ac.gate_drive(f"DRVL{q}", f"gll{q}", gl, d.edge_s, groups=groups))
     # the current's path: in at the input rail, through the high side, the inductor and
     # its DCR, out at the output. The low side hangs from the switch node to ground.
-    return parts, [f"SHS{q}", f"L{q}", f"RDCR{q}"]
+    return bridge + coil, driver, [f"SHS{q}", f"L{q}", f"RDCR{q}"]
 
 
 def build(d: SheetDesign, tstop_s: float) -> Sheet:
@@ -185,9 +276,21 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
     # with each real phase's part for part, in order. That is where the roles come from:
     # no string surgery, and it is wrong only if _phase stops being one function, which
     # the check below would catch.
-    reference, _ = _phase(ROLE_INDEX, d)
+    # The gate driver -- dead time, then gate drive into the switches -- is one circuit
+    # placed once per phase, so it is drawn once, as its own cell, and instantiated. The
+    # reference copy IS that cell: built with no phase index, its parts are named RGHA and
+    # its nets pwm, gh and gl, which are the symbol's pins.
+    ref_groups: dict = {}
+    ref_power, ref_driver, _ = _phase(ROLE_INDEX, d, ref_groups)
+    sh.declare_sub(SubSheet(
+        "driver",
+        "GATE DRIVER of one phase: dead time, then gate drive into the switches. One cell, "
+        "placed once per phase on the sheet above; the phases cannot differ.",
+        ref_driver, ["pwm", "gh", "gl"], {e.name: ref_groups[e.name] for e in ref_driver}))
+    reference = ref_power + ref_driver
     for k in range(1, d.phases + 1):
-        parts, spine = _phase(k, d, sh.group)
+        power, driver, spine = _phase(k, d, sh.group)
+        parts = power + driver
         if [type(e).__name__ for e in parts] != [type(e).__name__ for e in reference]:
             raise ValueError(f"phase {k} is not built like the reference phase: "
                              f"{len(parts)} parts against {len(reference)}")
@@ -196,6 +299,8 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
         sh.spine[f"Phase {k}"] = spine
         for e, ref in zip(parts, reference):
             sh.role[e.name] = ref.name
+        sh.place_sub("driver", f"DRV{k}", f"Phase {k}", [e.name for e in driver],
+                     group=f"driver {k}", role="DRV")
     sh.circuit.models.append(ck.DiodeModel("DBODY", 1e-12, 1.05, 0.01))
     # the model card is drawn as a part, so it needs a frame like everything else
     sh.section["DBODY"] = "Device models"
@@ -240,6 +345,7 @@ def build(d: SheetDesign, tstop_s: float) -> Sheet:
            ck.VDC("V3P3", "v3p3", "0", 3.3), ck.R("R3P3", "v3p3", "0", 1e3), group="3.3 V rail")
 
     sh.circuit.tran = ck.Tran(tstop_s / 20000, tstop_s, 1e-9, True, "gear", None, 1e-4)
+    sh.check_subs()
     return sh
 
 
@@ -349,7 +455,10 @@ def readability(geometry: dict, sections: dict, intent: dict | None = None,
     if intent:
         out["parts_drawn_the_wrong_way"] = wrong_way
         out["readable"] = out["readable"] and not wrong_way
-    if layout:
+    if layout is not None:
+        # an EMPTY layout is a sheet with no rail -- a cell of clusters -- and its spacing
+        # is still checked; only a caller that passes nothing opts out. The driver cell was
+        # judged with no spacing check at all until this said "is not None"
         from .arrangement import faults, spacing
         off_rail = faults(geometry.get("pins") or {}, layout)
         centres = {n: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
