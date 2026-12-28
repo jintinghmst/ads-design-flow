@@ -258,3 +258,34 @@ def test_the_declared_pinout_names_the_rail_pins_and_a_disagreement_with_the_inp
     d2 = declare.derive(_design(), said, PINOUTS)
     assert d2.spine["Phase 1"][0]["left_pin"] == "1", "the datasheet's pin, not the inputs' guess"
     assert any("the suite's inputs say VIN is pin 4; the pinout says 1" in n for n in d2.notes)
+
+
+def test_fanout_counts_parts_so_a_stage_with_all_its_pins_is_still_a_stage():
+    """Drawn with every datasheet pin, a power stage puts six VIN pins on the input rail
+    and ten SW pins on its switch node. Counted in pins, the switch node had eleven and
+    passed for a rail; the stage vanished and the sheet lost its phases."""
+    design = _design()
+    u2 = design.components["U2"]
+    for n in range(25, 31):
+        u2.pins[str(n)] = "VIN"
+    for n in range(10, 20):
+        u2.pins[str(n)] = "SW1"
+    del u2.pins["1"], u2.pins["2"]
+    nets = {}
+    for ref, c in design.components.items():
+        for pin, net in c.pins.items():
+            nets.setdefault(net, []).append((ref, pin))
+    design = designnet.Design("test", design.components, nets)
+    full = Pinout("DRMOS", [PPin(str(n), "VIN", "vin") for n in range(25, 31)]
+                  + [PPin(str(n), "SW", "sw") for n in range(10, 20)]
+                  + [PPin("3", "PGND", "gnd"), PPin("4", "BOOT", "boot"), PPin("5", "PWM", "in")],
+                  "DRMOS datasheet", True)
+    d = declare.derive(design, {"refs": {"ic": "U2", "inductor": "L1"}}, {"U2": full})
+    assert d.spine["Phase 1"] == [{"name": "U2", "left_pin": "25", "right_pin": "10"}, "L1"]
+    assert d.sections["U1"] == "Controller"
+    comps = [Component(r, "", c.fields, [Pin(k, "", v) for k, v in c.pins.items()],
+                       "vrm_lib:" + r if len(c.pins) > 2 else "ads_rflib:R")
+             for r, c in design.components.items()]
+    lay = ar.plan(placed_of(comps, kinds=d.kinds), d.spine, d.sections)
+    assert ar.fanout(placed_of(comps))["SW1"] == 3, "U2, L1 and the bootstrap capacitor: parts, not the twelve pins"
+    assert lay["Phase 1"]["periphery"] == {"U2": {"4": [{"name": "CB1", "near_pin": "1", "far_pin": "2"}]}}

@@ -9,7 +9,7 @@ the same declarations for it, from two sources, in this order:
 1. what the project already records. The suite's inputs name the power stage and the pin
    numbers of its VIN, SW and GND, the inductor, and every input and output capacitor by
    reference. Those are sourced, and they are taken as given.
-2. the netlist. A net on RAIL_FANOUT pins or more is a rail, labelled rather than wired,
+2. the netlist. A net on RAIL_FANOUT parts or more is a rail, labelled rather than wired,
    and never the place a part is drawn by. An IC with an inductor on one of its pins is a
    switching stage, and the rail passes through it from its input pin to that one. A
    two-terminal part on a local net that touches an IC's pin belongs to that IC's section;
@@ -27,8 +27,8 @@ from dataclasses import dataclass, field
 from . import pinout as po_mod
 from .orient import is_ground
 
-RAIL_FANOUT = 8        # a net on this many pins or more is a rail
-LOCAL_FANOUT = 5       # at most this many pins: a net a part can hang from a pin by
+RAIL_FANOUT = 8        # a net on this many parts or more is a rail
+LOCAL_FANOUT = 5       # at most this many parts: a net a part can hang from a pin by
 
 
 @dataclass
@@ -49,7 +49,8 @@ class Declarations:
 
 
 def _fanout(design) -> dict[str, int]:
-    return {net: len(pins) for net, pins in design.nets.items()}
+    """{net: how many PARTS are on it} -- parts, not pins, for the reason arrangement.fanout gives."""
+    return {net: len({ref for ref, _ in pins}) for net, pins in design.nets.items()}
 
 
 def derive(design, inputs: dict | None = None, pinouts: dict | None = None) -> Declarations:
@@ -79,50 +80,63 @@ def derive(design, inputs: dict | None = None, pinouts: dict | None = None) -> D
     stages = []                                   # (ic, vin_pin, sw_pin, inductor, far_net)
     mpn_of = lambda r: comps[r].fields.get("MPN", "")
     named_ic = refs.get("ic")
+    def pin_order(p):
+        return (not p.isdigit(), int(p) if p.isdigit() else p)
+
     for ic in ics:
-        for pin, net in comps[ic].pins.items():
-            for ind in inductors:
-                if net in comps[ind].pins.values() and not is_ground(net) and net not in rails:
-                    far = next(v for v in comps[ind].pins.values() if v != net)
-                    vin_pin = None
-                    po = pinouts.get(ic)
-                    if po is not None:
-                        pv, _ = po_mod.rail_pins(po, list(comps[ic].pins))
-                        if pv is not None and pv == str(pin):
-                            # the datasheet's VIN pin is the one the inductor is on: the
-                            # schematic's pin numbers are not the datasheet's. Said, and
-                            # the rail is found the old way so the sheet still draws.
-                            notes.append(f"{ic}: the inductor is on pin {pin}, which the pinout "
-                                         f"calls {po.by_number()[str(pin)].name}: the schematic's "
-                                         f"pin numbers do not match the {po.mpn} datasheet")
-                            pv = None
-                        if pv is not None:
-                            vin_pin = pv
-                            notes.append(f"{ic}: VIN is pin {pv} and SW pin {pin}, from its "
-                                         f"declared pinout ({po.source})")
-                            said = str(refs.get("ic_vin") or "")
-                            if said and said != pv and named_ic and \
-                                    (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)):
-                                notes.append(f"{ic}: the suite's inputs say VIN is pin {said}; "
-                                             f"the pinout says {pv}, which is used")
-                        q = po.by_number().get(str(pin))
-                        if q is not None and q.group not in ("sw", "vin"):
-                            notes.append(f"{ic}: the inductor is on pin {pin}, which the pinout "
-                                         f"calls {q.name} ({q.group}), not a switch-node pin")
-                    if vin_pin is None and named_ic and (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)) \
-                            and refs.get("ic_vin") in comps[ic].pins:
-                        vin_pin = str(refs["ic_vin"])
-                        notes.append(f"{ic}: VIN is pin {vin_pin} and SW pin {pin}, "
-                                     f"from the suite's inputs")
-                    if vin_pin is None:
-                        cands = [(fan.get(v, 0), p) for p, v in comps[ic].pins.items()
-                                 if v in rails and v != far]
-                        if cands:
-                            vin_pin = max(cands)[1]
-                            notes.append(f"{ic}: VIN taken as pin {vin_pin}, its pin on the "
-                                         f"widest rail that is not the inductor's output")
-                    if vin_pin is not None:
-                        stages.append((ic, vin_pin, pin, ind, far))
+        # one stage per inductor on the IC, through ONE of the IC's pins on the
+        # inductor's net: a power stage drawn with all its datasheet pins has ten SW
+        # pins there, and a stage per pin made ten phases of one. The pin is the
+        # pinout's first SW pin where there is a pinout, else the lowest-numbered.
+        po = pinouts.get(ic)
+        _, sw_declared = po_mod.rail_pins(po, list(comps[ic].pins)) if po is not None else (None, None)
+        for ind in inductors:
+            on_net = sorted((p for p, v in comps[ic].pins.items()
+                             if v in comps[ind].pins.values() and not is_ground(v) and v not in rails),
+                            key=pin_order)
+            if not on_net:
+                continue
+            pin = sw_declared if sw_declared in on_net else on_net[0]
+            net = comps[ic].pins[pin]
+            far = next(v for v in comps[ind].pins.values() if v != net)
+            vin_pin = None
+            if po is not None:
+                pv, _ = po_mod.rail_pins(po, list(comps[ic].pins))
+                if pv is not None and pv == str(pin):
+                    # the datasheet's VIN pin is the one the inductor is on: the
+                    # schematic's pin numbers are not the datasheet's. Said, and
+                    # the rail is found the old way so the sheet still draws.
+                    notes.append(f"{ic}: the inductor is on pin {pin}, which the pinout "
+                                 f"calls {po.by_number()[str(pin)].name}: the schematic's "
+                                 f"pin numbers do not match the {po.mpn} datasheet")
+                    pv = None
+                if pv is not None:
+                    vin_pin = pv
+                    notes.append(f"{ic}: VIN is pin {pv} and SW pin {pin}, from its "
+                                 f"declared pinout ({po.source})")
+                    said = str(refs.get("ic_vin") or "")
+                    if said and said != pv and named_ic and \
+                            (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)):
+                        notes.append(f"{ic}: the suite's inputs say VIN is pin {said}; "
+                                     f"the pinout says {pv}, which is used")
+                q = po.by_number().get(str(pin))
+                if q is not None and q.group not in ("sw", "vin"):
+                    notes.append(f"{ic}: the inductor is on pin {pin}, which the pinout "
+                                 f"calls {q.name} ({q.group}), not a switch-node pin")
+            if vin_pin is None and named_ic and (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)) \
+                    and refs.get("ic_vin") in comps[ic].pins:
+                vin_pin = str(refs["ic_vin"])
+                notes.append(f"{ic}: VIN is pin {vin_pin} and SW pin {pin}, "
+                             f"from the suite's inputs")
+            if vin_pin is None:
+                cands = [(fan.get(v, 0), p) for p, v in comps[ic].pins.items()
+                         if v in rails and v != far]
+                if cands:
+                    vin_pin = max(cands)[1]
+                    notes.append(f"{ic}: VIN taken as pin {vin_pin}, its pin on the "
+                                 f"widest rail that is not the inductor's output")
+            if vin_pin is not None:
+                stages.append((ic, vin_pin, pin, ind, far))
     stage_ic = {s[0] for s in stages}
     vout_nets = {s[4] for s in stages}
     # the converter's output is the inductor net with the most on it; the others are bias

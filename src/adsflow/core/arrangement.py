@@ -69,11 +69,14 @@ def _other(pins: dict[str, str], pin: str) -> tuple[str, str]:
 
 
 def fanout(placed: list[dict]) -> dict[str, int]:
-    out: dict[str, int] = {}
+    """{net: how many PARTS are on it}. Parts, not pins: a power stage drawn with all
+    its datasheet pins puts six VIN pins and ten SW pins on nets that have two parts on
+    them, and counting pins made its switch node a rail and lost the stage."""
+    out: dict[str, set] = {}
     for e in placed:
         for net in (e.get("pins") or {}).values():
-            out[net] = out.get(net, 0) + 1
-    return out
+            out.setdefault(net, set()).add(e["name"])
+    return {net: len(refs) for net, refs in out.items()}
 
 
 def _entry(e, by_name: dict) -> tuple:

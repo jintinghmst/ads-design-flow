@@ -344,6 +344,22 @@ schematic put the 3.3 V rail on pin 3, which is EN. Those are netlist errors the
 arrangement must not fix (it keeps the netlist identical by design); they go back to
 stage 2.
 
+**The schematic fixed against the datasheets (2026-12-28).** The errors the symbols
+exposed were corrected through `build_schematic`, the agent's own tool, and recorded in
+`iteration18/reports/schematic_changes.md`: every VIN, SW and PGND pin of both power
+stages connected; the TPS62125 renumbered to its datasheet (GND 1, VIN 2, EN 3, FB 5,
+VOS 6, SW 7, pad 9); the TLV70233's output moved from EN (3) to OUT (5) and EN tied to
+IN; CS3-CS10 of the controller shorted to AGND as its datasheet directs. The only pins
+still open are the ones the datasheets allow open. Three things in the engine gave way
+under symbols with all their pins and were fixed with it: a net's fanout is counted in
+parts, not pins (ten SW pins on one part made the switch node a rail and lost the
+stage); one stage is derived per inductor, through one IC pin; and a net's own earlier
+hops are no longer "conflicts" for its later ones -- which had been labelling every net
+of three pins or more since the router was written. Measured after: readable, every
+check empty, 25 nets wired and none unroutable (16 and 9 before), the rail a straight
+wire from each stage's SW pins to its inductor, the VIN and PGND pins bussed. `verify`
+has not been re-run against the new fingerprint; the review record waits on it.
+
 **What the picture says next.** The renderer. It draws every symbol as a box -- the pin
 names and numbers that now exist on the symbols are invisible in the PNG -- and every
 wire as the diagonal of its bounding box, because `read_sheet` gets no points off an ADS

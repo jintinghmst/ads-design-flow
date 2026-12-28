@@ -157,7 +157,7 @@ def _set_prop(inst, key: str, value: str):
 
 GRID = 0.25            # every pin of every ADS symbol examined sits on a 0.25 multiple
 TOL = 1e-6
-WIRE_FANOUT_MAX = 4    # above this a net is a rail: labels read better than a wire across the sheet
+WIRE_FANOUT_MAX = 4    # parts; above this a net is a rail: labels read better than a wire across the sheet
 WIRE_MAX_SPAN = 22.0   # and so does a long haul: past this, two pins are joined by name, not by wire
 RAIL_TRUNK_GAP = 9.0   # along a trunk, a wider gap than this starts a separate trunk
 TRUNK_OFFSETS = (1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5)
@@ -199,9 +199,24 @@ def _rail_groups(points, gap=RAIL_TRUNK_GAP):
         return out
 
     rows, cols = collect(by_row, True), collect(by_col, False)
-    best = rows if sum(len(m) for _, m in rows) >= sum(len(m) for _, m in cols) else cols
-    covered = {(round(x, 6), round(y, 6)) for _, m in best for x, y in m}
-    rest = [pt for _, pt in points if (round(pt[0], 6), round(pt[1], 6)) not in covered]
+    # Each pin goes with the longer of the two runs it is in: a bank's row of eight over
+    # its column of two or three, an IC's six VIN pins in a column over whatever happens
+    # to share their height. The first version chose rows or columns for the whole net,
+    # and a power stage's pin column tipped the input bank from its rows onto its columns.
+    key = lambda q: (round(q[0], 6), round(q[1], 6))
+    in_row = {key(q): len(m) for _, m in rows for q in m}
+    in_col = {key(q): len(m) for _, m in cols for q in m}
+    best = []
+    for horizontal, members in rows:
+        keep = [q for q in members if in_row[key(q)] >= in_col.get(key(q), 0)]
+        if len(keep) >= 2:
+            best.append((horizontal, keep))
+    for horizontal, members in cols:
+        keep = [q for q in members if in_col[key(q)] > in_row.get(key(q), 0)]
+        if len(keep) >= 2:
+            best.append((horizontal, keep))
+    covered = {key(q) for _, m in best for q in m}
+    rest = [pt for _, pt in points if key(pt) not in covered]
     return best, rest
 
 
@@ -515,7 +530,9 @@ def _draw_nets(design, components: list[dict], placed: dict) -> dict:
     for net, points in nets.items():
         if net in GROUND_NETS:
             kind[net] = "ground"
-        elif len(points) > WIRE_FANOUT_MAX or len(points) == 1:
+        elif len({ref.rsplit(".", 1)[0] for ref, _ in points}) > WIRE_FANOUT_MAX or len(points) == 1:
+            # counted in parts, not pins: a power stage's ten SW pins and its inductor
+            # are two parts, and the wire between them is the rail a reader follows
             kind[net] = "label"
         else:
             # A wire is worth drawing when it shows a local connection. Dragged across the
@@ -586,7 +603,15 @@ def _draw_nets(design, components: list[dict], placed: dict) -> dict:
         caller falls back to individual stubs, which are never wrong, only ugly."""
         xs = [q[0] for q in members]
         ys = [q[1] for q in members]
-        for d in TRUNK_OFFSETS:
+        # a trunk beside a symbol's pins goes outward from the body, the way the pins face
+        faces = {outward.get((round(x, 6), round(y, 6))) for x, y in members}
+        face = faces.pop() if len(faces) == 1 else None
+        offsets = list(TRUNK_OFFSETS)
+        if face is not None:
+            sign = face[1] if horizontal else face[0]
+            if sign:
+                offsets.sort(key=lambda d: (d * sign < 0, abs(d)))
+        for d in offsets:
             if horizontal:
                 ty = ys[0] + d
                 line = [(min(xs), ty), (max(xs), ty)]
@@ -647,12 +672,14 @@ def _draw_nets(design, components: list[dict], placed: dict) -> dict:
         mine = {(round(x, 6), round(y, 6)) for _, (x, y) in points}
         avoid = [pt for _, pt in all_pins if (round(pt[0], 6), round(pt[1], 6)) not in mine]
         avoid += [pt for pt in stub_ends if (round(pt[0], 6), round(pt[1], 6)) not in mine]
-        routes, here = [], list(drawn_segs)
+        routes = []
         for i, j in _chain(points):
-            r = _route(points[i][1], points[j][1], avoid, here)
+            # A hop is checked against the other nets' wires only. The earlier hops of
+            # this net share its pins, and a T on its own net is what a chain is; checked
+            # against them too, every hop from a pin already wired was a "conflict", so
+            # no net of three pins or more was ever wired -- all were labelled.
+            r = _route(points[i][1], points[j][1], avoid, drawn_segs)
             routes.append(r)
-            if r:
-                here = here + list(zip(r, r[1:]))      # later hops avoid the earlier ones too
         if any(r is None for r in routes):
             # Some pair cannot be reached without joining another net. Label the whole net
             # rather than draw part of it: a labelled net is always right, a short never is.
@@ -846,6 +873,15 @@ def build_schematic(req: dict) -> dict:
             placed_dicts, geom, arr.get("layout") or {}, arr.get("groups") or {},
             measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT),
             boxes=boxes, sides=sides)
+    # Parts the caller neither placed nor arranged land on a plain grid, which has to be
+    # coarse enough for the largest of them: a symbol drawn with all its datasheet pins
+    # reaches a dozen units each way, and on the four-unit grid of the first version two
+    # such parts shared pin points and the build was refused as an overlap.
+    loose = [c for c in req["components"] if (c.get("x") is None or c.get("y") is None)
+             and c["ref"] not in apos]
+    ext = [_extent(c["model"], geom, boxes) for c in loose]
+    pitch_x = _snap(max([4.0] + [l + r + 1.0 for l, r, _, _ in ext]))
+    pitch_y = _snap(max([4.0] + [u + d + 1.0 for _, _, u, d in ext]))
     with de.db.Transaction(design) as tr:
         design.clear_design()
         for k, c in enumerate(req["components"]):
@@ -855,7 +891,7 @@ def build_schematic(req: dict) -> dict:
             elif c["ref"] in apos:
                 at = apos[c["ref"]]
             else:
-                at = ((k % 8) * 4.0, -(k // 8) * 4.0)
+                at = ((k % 8) * pitch_x, -(k // 8) * pitch_y)
             # an angle the caller stated wins: they are looking at the sheet and the rule
             # is not. Only where they said nothing does the orientation rule decide.
             if c.get("angle") is not None:
