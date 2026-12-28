@@ -298,6 +298,35 @@ def review_sheet(project_dir: str, iteration: int | None = None) -> dict:
                       for c, r in (rep.get("subsheets") or {}).items()}}
 
 
+def render_schematic(project_dir: str, iteration: int | None = None) -> dict:
+    """Draw the picture of the schematic as it is now, without changing it: the sheet is
+    read back out of ADS and rendered with ADS's own symbols, pin names and numbers,
+    values, net names and wires, to iteration<N>/sim/figures/schematic.png, and one
+    close-up per section (``sections``) at a scale the pin names can be read at. Look at
+    them after any change; ``arrange_schematic`` and ``review_sheet`` draw their own
+    pictures as part of redrawing. Needs ADS."""
+    from .core import sheetview
+    from .core.suites import buck
+    backend = open_backend(project_dir)
+    if not hasattr(backend, "read_schematic_sheet"):
+        from .core.circuit import SimulationUnavailable
+        raise SimulationUnavailable("a picture of the schematic needs a backend that drew one: Keysight ADS")
+    if not backend.has_schematic():
+        raise ValueError("no schematic yet")
+    ctx = buck.context(project_dir, iteration)
+    geom = backend.read_schematic_sheet()
+    out = ctx.F.figures / "schematic.png"
+    sheetview.render(geom, out, "schematic")
+    # one close-up per section, at a scale its pin names and values can be read at
+    sections = {}
+    for title, box in sheetview.frames_of(geom):
+        slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in title).strip("_") or "frame"
+        sections[title] = str(sheetview.render(geom, ctx.F.figures / f"schematic_{slug}.png", title, crop=box))
+    return {"picture": str(out), "sections": sections, "parts": len(geom.get("parts") or {}),
+            "wires": len(geom.get("wires") or []), "net_labels": len(geom.get("labels") or []),
+            "symbols_drawn": sorted(k for k, v in (geom.get("symbols") or {}).items() if v.get("shapes"))}
+
+
 def arrange_schematic(project_dir: str, iteration: int | None = None) -> dict:
     """Redraw the schematic the way a reader expects a converter drawn: the power path
     as a rail through each power stage into its inductor, the input and output banks
@@ -451,6 +480,7 @@ def read_board(project_dir: str) -> dict:
 
 
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
+         render_schematic,
          design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
          start_layout, start_board, place_parts, route_board, read_board, pin_positions,
          export_bom, review_sheet, arrange_schematic]

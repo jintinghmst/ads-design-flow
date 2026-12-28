@@ -122,6 +122,9 @@ library=..., cell=...)`.
    pins), checks the netlist is unchanged, and renders it. A rail that "bends through the
    IC" means the schematic's pin numbers are not the datasheet's (the `hint` says so):
    that is a schematic error, not a drawing one. Look at the picture.
+8. `render_schematic` whenever you want to look again without redrawing: the sheet as it
+   is, with ADS's own symbols, pin names, values and net names, and one close-up per
+   section (`sections`). Look at the close-ups: the whole sheet is too small to read.
 
 ## Stage 3: schematic simulation and review
 

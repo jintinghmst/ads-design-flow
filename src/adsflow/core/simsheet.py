@@ -451,12 +451,30 @@ def readability(geometry: dict, sections: dict, intent: dict | None = None,
     # a blank line is drawn as a space to keep its height; two of those sharing a spot is
     # not the "text stacked on text" complaint, so only real labels are compared
     texts = [t for t in texts if (t.get("text") or "").strip()]
-    stacked = []
-    for i in range(len(texts)):
-        for j in range(i + 1, len(texts)):
-            if _overlap(list(map(float, texts[i]["bbox"])),
-                        list(map(float, texts[j]["bbox"])), slack=0.01):
-                stacked.append((texts[i]["text"][:40], texts[j]["text"][:40]))
+
+    def stacked_in(items):
+        out = []
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                if _overlap(list(map(float, items[i]["bbox"])),
+                            list(map(float, items[j]["bbox"])), slack=0.01):
+                    out.append((items[i]["text"][:40], items[j]["text"][:40]))
+        return out
+
+    stacked = stacked_in(texts)
+    # The net names on the wires and each part's name where ADS annotates it are text a
+    # reader has to read too, and any two on one spot are the same complaint. They are
+    # read back only since the picture needed them, and the first comparison found 22
+    # on the simulation sheet (a switch's annotation block over its neighbours' names,
+    # net names on part names) and none on the deliverable. Reported, not yet gating:
+    # the placement has to learn the annotation boxes before the gate can close.
+    words = list(texts)
+    words += [{"text": t.get("text") or "", "bbox": t["bbox"]} for t in (geometry.get("labels") or [])
+              if (t.get("text") or "").strip()]
+    words += [{"text": name, "bbox": inst["annotation"]}
+              for name, inst in (geometry.get("instances") or {}).items()
+              if inst.get("annotation") and not inst.get("sim")]
+    stacked_words = [pair for pair in stacked_in(words) if pair not in stacked]
 
     wrong_way = []
     if intent:
@@ -465,6 +483,7 @@ def readability(geometry: dict, sections: dict, intent: dict | None = None,
 
     out = {
         "parts": len(parts), "frames": len(rects), "labels": len(texts),
+        "texts_compared": len(words), "texts_on_top_of_each_other": stacked_words,
         "parts_outside_any_frame": outside,
         "frames_that_overlap": frame_clashes,
         "labels_on_top_of_each_other": stacked,

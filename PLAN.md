@@ -360,11 +360,31 @@ check empty, 25 nets wired and none unroutable (16 and 9 before), the rail a str
 wire from each stage's SW pins to its inductor, the VIN and PGND pins bussed. `verify`
 has not been re-run against the new fingerprint; the review record waits on it.
 
-**What the picture says next.** The renderer. It draws every symbol as a box -- the pin
-names and numbers that now exist on the symbols are invisible in the PNG -- and every
-wire as the diagonal of its bounding box, because `read_sheet` gets no points off an ADS
-`Line` shape; an L-shaped route therefore renders as a slash that is not on the sheet.
-Reading wire points back and drawing glyphs, names, numbers and values is the next item.
+**1.10 The picture draws what ADS keeps. DONE.**
+The renderer drew every part as a box and every wire as the diagonal of its bounding box,
+because that was all `read_sheet` could get. It can get everything: an ADS `Line` has no
+`points` but its `get_outline()` has the vertices; every symbol view is readable,
+`ads_rflib`'s included, as lines, arcs (radius in database units, 25600 to the unit),
+ellipses and texts; an instance has its origin, orientation, annotation box and
+parameters; a wire knows its net and its label. `read_sheet` now returns all of it and
+`sheetview.render` draws it placed as ADS placed it -- capacitor plates, inductor bumps,
+resistor zigzags, ground symbols, the generated symbols with their pin names and numbers
+and titles, each part's name and value where ADS annotates it, the net names where ADS
+put them, and wires with their corners. `render_schematic` draws the picture of the
+schematic as it is, without redrawing it, plus one close-up per section at a scale the
+pin names read at. The stacked-text check compares the net names and the part names as
+well as the section titles now that they are read back (`texts_on_top_of_each_other`):
+on the vrm sheet none of 201 texts is on another; on the simulation sheet 22 are -- a
+switch's annotation block over its neighbours' names, net names on part names -- which
+is the first time that check has had anything to find. It is reported and not yet
+gating, because the placement does not know the annotation boxes it would have to make
+room for; that is the next item, and then the gate closes.
+
+**What the picture says next.** Net names sit on the ends of their stubs as ADS places
+them, which on a dense IC puts them against the pin numbers; a hand-drawn sheet offsets
+them. The placement has to learn the annotation boxes (the probe can measure them as it
+measures the pins) and the stubs have to leave room for a name. And the picture is
+matplotlib's fonts and weights, not ADS's: it is the geometry, not the look.
 
 **Ceiling, stated plainly.** Symbol shapes belong to the ADS library and routing to its
 router. The achievable outcome is a competently arranged ADS schematic, not something that

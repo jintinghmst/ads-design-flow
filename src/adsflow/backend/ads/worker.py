@@ -2023,6 +2023,50 @@ def doctor(req: dict) -> dict:
     return out
 
 
+SYMBOL_DBU = 25600.0    # database units per schematic unit: an arc of radius 1920 spans 0.075
+
+
+def _symbol_graphics(lib: str, cell: str) -> dict:
+    """A symbol's drawing as ADS keeps it, in symbol units at R0: lines as their vertices,
+    arcs by centre, radius and angles, ellipses and rectangles by box, texts with their box
+    and height. Read so the picture can show ADS's own symbols rather than boxes. A cell
+    whose symbol cannot be opened gives nothing, and the picture falls back to its box."""
+    de, db_uu = _de()
+    try:
+        sym = db_uu.open_design(f"{lib}:{cell}:symbol", de.db.DesignMode.READ_ONLY)
+    except Exception:
+        return {}
+    box = lambda b: [float(b.x1), float(b.y1), float(b.x2), float(b.y2)]
+    shapes = []
+    for s in sym.shapes:
+        kind = type(s).__name__
+        try:
+            if kind == "Line":
+                pts = [[float(q.x), float(q.y)] for q in s.get_outline().points]
+                if len(pts) >= 2:
+                    shapes.append({"kind": "line", "points": pts})
+            elif kind == "Arc":
+                shapes.append({"kind": "arc", "center": [float(s.center.x), float(s.center.y)],
+                               "radius": float(s.radius) / SYMBOL_DBU, "start": float(s.start_angle),
+                               "sweep": float(s.angle), "bbox": box(s.bbox)})
+            elif kind == "Ellipse":
+                shapes.append({"kind": "ellipse", "bbox": box(s.bbox)})
+            elif kind == "Rect":
+                shapes.append({"kind": "rect", "bbox": box(s.bbox)})
+            elif kind == "Text":
+                shapes.append({"kind": "text", "text": s.text_string, "bbox": box(s.bbox),
+                               "height": float(s.text_height),
+                               "orient": str(s.orientation).split(".")[-1],
+                               "align": str(s.alignment).split(".")[-1]})
+        except Exception:
+            continue
+    try:
+        sbox = box(sym.bbox)
+    except Exception:
+        sbox = None
+    return {"shapes": shapes, "bbox": sbox}
+
+
 def read_sheet(req: dict) -> dict:
     """Geometry of a drawn sheet: where each part sits, and every frame and label on it.
 
@@ -2043,21 +2087,58 @@ def read_sheet(req: dict) -> dict:
     # orientation against the box would report the wrong answer with great confidence.
     pins = {inst.name: {k: list(v) for k, v in _pin_points(inst).items()}
             for inst in design.instances if inst.cell_name not in SIM_CELLS}
-    rects, texts, wires, kinds = [], [], [], {}
+    # Every instance for the picture, ground symbols included: its cell, where it sits
+    # and which way it faces, its value and the box ADS annotates it in; and each
+    # cell's own drawing, read once, so the picture shows ADS's symbols.
+    instances, cells = {}, set()
+    for inst in design.instances:
+        lib, cell = inst.library_name, inst.cell_name
+        value, mpn, ann = "", "", None
+        if cell in ("R", "L", "C"):
+            try:
+                value = inst.parameters[cell].value
+            except Exception:
+                pass
+        try:
+            for prop in inst.props:
+                if prop.name == "MPN":
+                    mpn = str(prop.value)
+        except Exception:
+            pass
+        try:
+            ann = box(inst.bbox_annotation_only)
+        except Exception:
+            pass
+        instances[inst.name] = {"cell": f"{lib}:{cell}", "origin": [float(inst.origin.x), float(inst.origin.y)],
+                                "orient": str(inst.orient).split(".")[-1], "value": value, "mpn": mpn,
+                                "annotation": ann, "sim": cell in SIM_CELLS}
+        cells.add((lib, cell))
+    symbols = {f"{lib}:{cell}": _symbol_graphics(lib, cell) for lib, cell in sorted(cells)}
+    rects, texts, wires, labels, kinds = [], [], [], [], {}
     for shape in design.shapes:
         kind = type(shape).__name__
         kinds[kind] = kinds.get(kind, 0) + 1
         if kind in ("Line", "Polyline", "Path"):
+            # the vertices (an ADS Line has no .points; its outline has), else the box,
+            # which for an axis-aligned two-point wire is the wire
             try:
-                wires.append([[float(pt.x), float(pt.y)] for pt in shape.points])
+                pts = [[float(q.x), float(q.y)] for q in shape.get_outline().points]
+                wires.append(pts if len(pts) >= 2 else box(shape.bbox))
             except Exception:
                 wires.append(box(shape.bbox))
+            try:
+                lab = shape.find_first_wire_label()
+                if lab is not None and (lab.text_string or "").strip():
+                    labels.append({"text": lab.text_string, "bbox": box(lab.bbox)})
+            except Exception:
+                pass
         if kind == "Text":
             texts.append({"text": shape.text_string, "bbox": box(shape.bbox)})
         elif kind == "Rect":
             rects.append(box(shape.bbox))
     return {"parts": parts, "pins": pins, "rects": rects, "texts": texts,
-            "kinds": kinds, "wires": wires}
+            "kinds": kinds, "wires": wires, "instances": instances, "symbols": symbols,
+            "labels": labels}
 
 
 OPS = {"build_schematic": build_schematic, "read_sheet": read_sheet, "read_schematic": read_schematic, "set_fields": set_fields,

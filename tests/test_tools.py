@@ -65,6 +65,14 @@ def test_server_lists_every_tool_over_stdio(tmp_path):
     assert not res.is_error and "write the specification" in json.dumps(res.structured_content or res.content[0].text)
 
 
+def test_render_schematic_refuses_where_nothing_drew(tmp_path):
+    from adsflow.core.circuit import SimulationUnavailable
+    p = str(tmp_path / "buck")
+    tools.create_project(p, backend="fake")
+    with pytest.raises(SimulationUnavailable, match="needs a backend that drew one"):
+        tools.render_schematic(p)
+
+
 def test_review_sheet_refuses_where_nothing_can_draw(tmp_path):
     """The fake backend cannot draw a sheet, and the tool must say so rather than judge a
     drawing that does not exist. It is reached the same way verify is -- the suite's own

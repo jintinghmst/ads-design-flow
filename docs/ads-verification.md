@@ -46,7 +46,9 @@ To repeat the check on another machine or release:
 | A symbol drawn from a plan (`worker._draw_symbol_plan`: body polyline, title, and per pin a pin figure, a lead, name and number texts, `find_or_add_net` + `ScalarTerm` + `add_pin`) reads back through `read_sheet` with every pin exactly where the plan put it, connected or not, and a second build regenerates it in place (`open_design(WRITE)` then `clear_design()`) without stacking | run on ADS 2026 (test_a_declared_pinout_is_drawn_as_planned_and_read_back_so) |
 | **Every pin figure of an instance carries a net.** A pin nothing is wired to reads back on an auto-named net (`N__7`) of its own, so a symbol with all its datasheet pins puts the sheet's open pins into `read_schematic` as nets; `session.components()` reports a pin whose auto-named net has no other member as unconnected (net `""`), and an auto-named net on two pins -- a wire nobody labelled -- stays | run on ADS 2026 |
 | `find_or_add_net` refuses punctuation in a name: `Invalid character '/' in input name: TOUT/FLT`. The term names of a generated symbol are letters, digits and underscores (`core/pinout.symbol_plan`), and the datasheet's name is the text drawn | run on ADS 2026 |
-| `read_sheet` gets no `points` off an ADS `Line` shape and falls back to its bounding box, so every wire is read back as `[x1, y1, x2, y2]`; an axis-aligned two-point wire is read exactly, an L-shaped route is read as its diagonal | run on ADS 2026 |
+| An ADS `Line` has no `points`, but **`shape.get_outline().points`** has its vertices (an L-shaped route reads back as three points); `shape.net.name` is its net and `shape.find_first_wire_label()` its label (an `AttrDisplay` with `text_string` and `bbox`), or None | run on ADS 2026 |
+| An instance has `origin` (PointF), `orient` (`Orientation.R0/R90/R180/R270`, plus the MX/MY mirrors of OpenAccess; a part placed at angle -90 reads back `R270` with its body at (y, -x)), `bbox_annotation_only` (the box of its name and value labels) and `bbox_with_annotation`; `inst.props` are the fields set with `_set_prop` | run on ADS 2026 |
+| **Symbol views are readable**, `ads_rflib`'s included: `db_uu.open_design("ads_rflib:C:symbol", READ_ONLY).shapes` gives `Line` (vertices via `get_outline().points`), `Arc` (`center` in schematic units, `radius` in database units -- 1920 for 0.075, so 25600 per unit -- `start_angle`, `stop_angle`, `angle` = the sweep anticlockwise), `Ellipse` (box), `Dot` (a pin marker; no outline) and, on generated symbols, `Text` (`text_string`, `bbox`, `text_height`, `alignment`, `orientation`, `font_name`). `worker._symbol_graphics` reads them so the picture draws ADS's own symbols | run on ADS 2026 (probe_symbols.py) |
 | There is **no power-rail symbol** in ADS: `$HPEESOF_DIR/oalibs/itemmap.txt` has `GROUND`/`SYM_Ground` and nothing equivalent for a supply. `GLOBALNODE` exists and is **unverified**. Rails are drawn as labelled stubs, which is the ADS idiom | `itemmap.txt`, ADS 2026 |
 | `design.instances["C1"]`, iteration over `design.instances`, `inst.cell_name`, `inst.view_name`, `inst.name` | run on ADS 2026 |
 | `inst.library_name` is the instance's library (**not** `inst.lib_name`, which does not exist) | run on ADS 2026 |
@@ -156,7 +158,6 @@ already knows every reference and net and can place layout instances directly.
 | Item | Where | How it will be settled |
 |---|---|---|
 | Pin numbering of symbols beyond R, L, C, `Diode` (pin 1 = anode), `V_DC`, `VtPulse`, `SDD2P` | `session.render`, `build_schematic` | as each new symbol is used |
-| The points of a multi-segment wire (`Polyline`/`Path`), so `read_sheet` and the renderer stop drawing an L-shaped route as a diagonal | `worker.read_sheet`, `sheetview.render` | with the renderer (PLAN 1.9, next) |
 | Whether Momentum runs headless from `MomEngine.exe` / `adsMomWrapper.bat`, and whether this machine is licensed for it | stage 5 | an actual Momentum run on a saved layout |
 | PIPro DC-IR / PI-AC automation; `extract_buck` on the ADS backend | stage 5 | PIPro has no separate engine binary -- it is a workflow over the EM engines and an `emSetup` view, so the route has to be found |
 | Gerber / ODB++ / IPC-2581 **export** | stage 6 | not in the Python API (`keysight.ads.pcb` only imports). The AEL words `de_export_layout` / `de_export_design` resolve after `ael.call.load(".../de/ael/detransdlg.atf")`, but that file reports an unresolved dependency (`de_get_option_file_name`) and says it was not loaded, so calling them is unproven |
@@ -171,7 +172,9 @@ already knows every reference and net and can place layout instances directly.
 Importing `keysight.ads.de` holds the Schematic and Layout licences for the whole Python
 session, so the worker runs one request per process and releases them when it exits. On this
 machine the import, the schematic edits and `CircuitSimulator.run_netlist` all succeeded
-headless.
+headless. Two worker processes run at once here: the read-back probes, an arrangement and
+the ADS test suite all ran while a two-hour transient verification was simulating in
+another process (2026-12-28), so a long run does not block the drawing tools.
 
 ## Harmless noise
 

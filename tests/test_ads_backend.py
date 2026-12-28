@@ -422,8 +422,28 @@ def test_a_declared_pinout_is_drawn_as_planned_and_read_back_so(tmp_path):
     for n, (px, py) in plan.items():
         assert abs(xy[n][0] - ox - px) < 1e-6 and abs(xy[n][1] - oy - py) < 1e-6, f"pin {n}"
     # VCC's label stub leaves its pin to the left, the way the pin faces (read_sheet
-    # gives a wire as its bounding box, [x1, y1, x2, y2])
+    # gives a wire as its vertices)
     x, y = xy["1"]
-    assert [x - 0.5, y, x, y] in [[round(v, 6) for v in w] for w in geom["wires"] if len(w) == 4]
+    stubs = [sorted((round(float(a), 6), round(float(b), 6)) for a, b in w)
+             for w in geom["wires"] if isinstance(w[0], list)]
+    assert sorted([(x - 0.5, y), (x, y)]) in stubs
     read = {p.number: p.net for p in b.components()["U1"].pins if p.net}
     assert read == {"1": "V3P3", "2": "PWM", "3": "COMP", "4": "FB", "5": "GND"}
+    # what the picture is drawn from: the wire's vertices (RC's COMP pin to U1's is an
+    # L, three points), every instance's cell, origin, orientation, value and annotation
+    # box, the symbol's own strokes and texts, and the net names where ADS put them
+    assert any(isinstance(w[0], list) and len(w) == 3 for w in geom["wires"]), "an L-shaped route has three vertices"
+    inst = geom["instances"]
+    assert inst["CC"]["orient"] == "R270" and inst["CC"]["origin"] == [-16.0, -2.0] and inst["CC"]["value"] == "1 nF"
+    assert inst["RC"]["value"] == "10 kOhm" and inst["RC"]["annotation"] is not None
+    assert inst["U1"]["cell"] == "buck_lib:CTRL" and inst["U1"]["orient"] == "R0" and inst["U1"]["mpn"] == "CTRL"
+    assert any(v["cell"] == "ads_rflib:GROUND" and v["sim"] for v in inst.values())
+    sym = geom["symbols"]["buck_lib:CTRL"]["shapes"]               # generated in the project's library
+    assert {s["text"] for s in sym if s["kind"] == "text"} >= {"COMP", "3", "PGOOD", "8", "CTRL"}
+    assert any(s["kind"] == "line" and len(s["points"]) == 5 for s in sym), "the body is a closed polyline"
+    assert all(s["kind"] in ("line", "arc", "ellipse", "rect", "text") for s in geom["symbols"]["ads_rflib:C"]["shapes"])
+    assert any(s["kind"] == "arc" for s in geom["symbols"]["ads_rflib:C"]["shapes"]), "a capacitor's curved plate"
+    assert {t["text"] for t in geom["labels"]} >= {"V3P3", "COMP", "FB", "PWM"}
+    from adsflow.core import sheetview
+    png = sheetview.render(geom, tmp_path / "sheet.png", "test")
+    assert png.is_file() and png.stat().st_size > 10000
