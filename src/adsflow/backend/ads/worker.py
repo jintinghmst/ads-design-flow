@@ -528,6 +528,20 @@ def _draw_nets(design, components: list[dict], placed: dict) -> dict:
     drawn_segs: list = []
     crowded: list = []
 
+    # which way a pin of a symbol drawn from a declared pinout faces: its label stub
+    # leaves that way, as a hand-drawn net name sits on a short line out of the pin
+    outward: dict = {}
+    for c in components:
+        plan = c.get("symbol")
+        if not plan:
+            continue
+        pts = pins_of.get(c["ref"], {})
+        for q in plan["pins"]:
+            pt = pts.get(str(q["number"]))
+            if pt is not None:
+                outward[(round(pt[0], 6), round(pt[1], 6))] = \
+                    {"left": (-1.0, 0.0), "right": (1.0, 0.0), "bottom": (0.0, -1.0)}[q["side"]]
+
     def stub(x, y, dy, label=None, avoid=(), symbol=None):
         """A labelled stub off a pin, or a ground symbol on one.
 
@@ -537,8 +551,13 @@ def _draw_nets(design, components: list[dict], placed: dict) -> dict:
         left unconnected and reported. An unconnected pin is wrong and visible; a stub that
         silently joins two nets is wrong and invisible."""
         first = (x, y + dy)
+        dirs = [(0.0, dy / abs(dy)), (0.0, -dy / abs(dy)), (-1.0, 0.0), (1.0, 0.0)]
+        prefer = outward.get((round(x, 6), round(y, 6)))
+        if prefer in dirs:
+            dirs.remove(prefer)
+            dirs.insert(0, prefer)
         for length in (abs(dy), abs(dy) * 2, abs(dy) * 3, abs(dy) * 4):
-            for dx_, dy_ in ((0.0, dy / abs(dy)), (0.0, -dy / abs(dy)), (-1.0, 0.0), (1.0, 0.0)):
+            for dx_, dy_ in dirs:
                 # the pin's own coordinate is kept on the axis the stub leaves along, so the
                 # stub stays axis-aligned and starts on the pin
                 trial = (x + dx_ * length, y + dy_ * length)
@@ -675,8 +694,12 @@ def _symbol_pins(lib: str, cell: str) -> set:
     return out
 
 
-def _generate_symbol(req: dict, cell: str, pins: dict, names: dict) -> str:
+def _generate_symbol(req: dict, cell: str, pins: dict, names: dict, plan: dict | None = None) -> str:
     """A generic rectangular symbol for a part ADS has no cell for, in the project's own library.
+
+    With ``plan`` -- the symbol the core laid out from a declared pinout
+    (core/pinout.symbol_plan) -- that plan is drawn figure for figure instead, every
+    datasheet pin on the side its function puts it (_draw_symbol_plan).
 
     Most real parts -- a multiphase controller, a DrMOS power stage -- have no ADS symbol, and
     without one they cannot go on the schematic at all.
@@ -686,6 +709,8 @@ def _generate_symbol(req: dict, cell: str, pins: dict, names: dict) -> str:
     with only pin dots and no body is electrically complete and visually absent -- on a sheet it
     reads as a scatter of unconnected dots, which is what the first version of this produced."""
     de, db_uu = _de()
+    if plan:
+        return _draw_symbol_plan(req, cell, plan)
     name = f"{req['library']}:{cell}:symbol"
     try:
         sym = db_uu.create_symbol(name)
@@ -726,6 +751,47 @@ def _generate_symbol(req: dict, cell: str, pins: dict, names: dict) -> str:
     return f"{req['library']}:{cell}"
 
 
+def _draw_symbol_plan(req: dict, cell: str, plan: dict) -> str:
+    """The symbol the core planned from a declared pinout, drawn as planned: the body,
+    the title above it, and for every declared pin a pin figure, a lead to the body, the
+    datasheet name inside and the number outside. Nothing is decided here; where each
+    thing goes is the plan's, so the same plan judged against the pins read back off the
+    sheet (core/pinout.symbol_faults) is a check of this drawing and not of itself."""
+    de, db_uu = _de()
+    name = f"{req['library']}:{cell}:symbol"
+    try:
+        sym = db_uu.create_symbol(name)
+    except Exception:                                # already there: WRITE opens it empty
+        sym = db_uu.open_design(name, de.db.DesignMode.WRITE)
+    layer = db_uu.LayerId(ADS_DEVICE_LAYER)
+    align = lambda a: getattr(db_uu.TextAlignment, a)
+    x0, y0, x1, y1 = plan["body"]
+    with de.db.Transaction(sym) as tr:
+        try:
+            sym.clear_design()                       # a regeneration starts from nothing
+        except Exception:
+            pass
+        sym.add_wire([(x0, y1), (x1, y1), (x1, y0), (x0, y0), (x0, y1)], layer_id=layer)
+        tx, ty = plan["title_at"]
+        sym.add_text(layer, plan["title"], (tx, ty), SYMBOL_FONT, plan["title_h"], align("LOWER_CENTER"))
+        for i, q in enumerate(plan["pins"]):
+            fig = sym.add_pin_fig_for_term_type(de.db.TermType.INPUT_OUTPUT, (q["x"], q["y"]))
+            (ax, ay), (bx, by) = q["lead"]
+            sym.add_wire([(ax, ay), (bx, by)], layer_id=layer)
+            if q.get("show_name", True):
+                sym.add_text(layer, q["name"], tuple(q["name_at"]), SYMBOL_FONT, plan["text_h"],
+                             align(q["name_align"]))
+            sym.add_text(layer, str(q["number"]), tuple(q["number_at"]), SYMBOL_FONT, plan["num_h"],
+                         align(q["number_align"]))
+            net = sym.find_or_add_net(q["term"])
+            num = int(q["number"]) if str(q["number"]).isdigit() else i + 1
+            term = db_uu.ScalarTerm(net, q["term"], de.db.TermType.INPUT_OUTPUT, number=num)
+            sym.add_pin(term, fig)
+        tr.commit()
+    sym.save_design()
+    return f"{req['library']}:{cell}"
+
+
 def build_schematic(req: dict) -> dict:
     """req: workspace, library, cell, components [{ref, value, model "lib:cell", fields, pins
     {number: net}, pin_names {number: name}, value_param}]. Replaces the cell's schematic.
@@ -734,8 +800,18 @@ def build_schematic(req: dict) -> dict:
     ws = _workspace(req)
     _library(req, ws)
     generated = []
+    sides: dict = {}                                # model -> {pin: side}, from the plans
     for c in req["components"]:                     # before the schematic transaction opens
         lib, cell = c["model"].split(":", 1)
+        if c.get("symbol") and (lib == req["library"] or not de.cellview_exists(lib, cell, "symbol")):
+            # a declared pinout: drawn afresh every build, so the sheet never carries a
+            # symbol an older declaration produced
+            c["model"] = _generate_symbol(req, cell, c.get("pins") or {}, c.get("pin_names") or {},
+                                          plan=c["symbol"])
+            sides[c["model"]] = {str(q["number"]): q["side"] for q in c["symbol"]["pins"]}
+            generated.append({"ref": c["ref"], "asked_for": f"{lib}:{cell}", "generated": c["model"],
+                              "from": "declared pinout"})
+            continue
         if de.cellview_exists(lib, cell, "symbol"):
             continue                                # ADS has the real symbol; use it
         own, pins = req["library"], c.get("pins") or {}
@@ -769,7 +845,7 @@ def build_schematic(req: dict) -> dict:
             names, arr.get("sections") or {}, arr.get("order") or [], arr.get("row2") or [],
             placed_dicts, geom, arr.get("layout") or {}, arr.get("groups") or {},
             measure=lambda t: design.calculate_text_width(t, TB_FONT_H * 1.4, SYMBOL_FONT),
-            boxes=boxes)
+            boxes=boxes, sides=sides)
     with de.db.Transaction(design) as tr:
         design.clear_design()
         for k, c in enumerate(req["components"]):
@@ -1373,8 +1449,10 @@ def _pin_at(geom: dict, model: str, pin: str, origin: tuple, angle: float) -> tu
     return (origin[0] + dx, origin[1] + dy)
 
 
-def _rail_block(lay: dict, parts: dict, geom: dict, boxes: dict | None = None) -> tuple:
-    """One section's rail along y = 0: (pos, angles, width, depth), origin at the left.
+def _rail_block(lay: dict, parts: dict, geom: dict, boxes: dict | None = None,
+                sides: dict | None = None) -> tuple:
+    """One section's rail along y = 0: (pos, angles, width, depth, rise), origin at the
+    left; ``rise`` is how far the block reaches above the rail line.
 
     Node by node: the shunt chains hang in columns, each member's top pin a CHAIN_GAP under
     the one above and the first on the rail line; then the spine part to the next node lies
@@ -1383,7 +1461,7 @@ def _rail_block(lay: dict, parts: dict, geom: dict, boxes: dict | None = None) -
     """
     pos, angles = {}, {}
     boxes = boxes or {}
-    x, lowest = 0.0, 0.0
+    x, lowest, rise = 0.0, 0.0, 0.0
     spine, nodes = lay["spine"], lay["nodes"]
     periphery = lay.get("periphery") or {}
     for i, node in enumerate(nodes):
@@ -1415,18 +1493,21 @@ def _rail_block(lay: dict, parts: dict, geom: dict, boxes: dict | None = None) -
             x += SPINE_LEAD
             if s.get("kind") == "IC":
                 # The rail passes through the IC: in at its left pin, out at its right.
-                # The symbol is too tall to sit on the rail line by a pin, so its top
-                # sits on the line and the rail comes down to the pins by wire, as it
-                # does on every reference. The pins' parts hang beside it; the rail
-                # continues after them.
+                # The left pin sits on the rail line, so the rail runs straight into it
+                # and -- from a symbol drawn with SW level with VIN -- straight out to
+                # the inductor. What the symbol has above that pin rises above the
+                # line, and the frame is told how far. The pins' parts hang beside it;
+                # the rail continues after them.
                 bpos, bang, bl, br, bu, bd = _ic_block(s["name"], periphery.get(s["name"], {}),
-                                                       parts, geom, boxes)
-                origin = (x + bl, -bu)
+                                                       parts, geom, boxes, sides)
+                _, py = g.get(str(s["left_pin"]), (0.0, 0.0))
+                origin = (_snap(x + bl), _snap(-py))        # an IC sits on the grid, so its pins do
                 pos[s["name"]], angles[s["name"]] = origin, 0.0
                 for n, (dx, dy) in bpos.items():
                     pos[n] = (origin[0] + dx, origin[1] + dy)
                 angles.update(bang)
-                lowest = min(lowest, -(bu + bd))
+                rise = max(rise, bu - py)
+                lowest = min(lowest, -py - bd)
                 x = x + bl + br + NODE_GAP
                 continue
             angle = 0.0 if (e.get("kind") == "Switch" or len(g) != 2) else \
@@ -1448,7 +1529,7 @@ def _rail_block(lay: dict, parts: dict, geom: dict, boxes: dict | None = None) -
                 pos[p["name"]], angles[p["name"]] = porigin, pangle
                 lowest = min(lowest, -PARALLEL_DROP - 0.5)
             x = max(xr, x + 1.0) + NODE_GAP
-    return pos, angles, x, -lowest
+    return pos, angles, x, -lowest, rise
 
 
 def _extent(model: str, geom: dict, boxes: dict) -> tuple:
@@ -1471,9 +1552,12 @@ def _extent(model: str, geom: dict, boxes: dict) -> tuple:
     return max(0.0, -x0) + m, max(0.0, x1) + m, max(0.0, y1) + m, max(0.0, -y0) + m
 
 
-def _ic_block(ic: str, hang: dict, parts: dict, geom: dict, boxes: dict) -> tuple:
+def _ic_block(ic: str, hang: dict, parts: dict, geom: dict, boxes: dict,
+              sides: dict | None = None) -> tuple:
     """An IC with its pins' parts: (pos, angles, left, right, up, down), the IC at the
-    origin, extents from it.
+    origin, extents from it. ``sides`` ({model: {pin: side}}) comes from the symbol's
+    plan: a bottom pin's parts hang in a column beneath it, and every bottom pin keeps
+    the room under it for a ground symbol.
 
     Each pin's parts run in a row away from the IC at the pin's height, PIN_LEAD from the
     pin and PIN_PITCH apart, each standing upright with its near pin on the row so the
@@ -1485,24 +1569,31 @@ def _ic_block(ic: str, hang: dict, parts: dict, geom: dict, boxes: dict) -> tupl
     e = parts[ic]
     g = geom.get(e["model"]) or {}
     left, right, up, down = _extent(e["model"], geom, boxes)
+    pin_side = (sides or {}).get(e["model"]) or {}
+    for pin, (px, py) in g.items():
+        if pin_side.get(str(pin)) == "bottom":
+            down = max(down, -py + 1.5)
     pos, angles = {}, {}
     for pin, row in hang.items():
         px, py = g.get(str(pin), (0.0, 0.0))
+        bottom = pin_side.get(str(pin)) == "bottom"
         side = -1.0 if px <= 0.0 else 1.0
         for j, m in enumerate(row):
             pe = parts[m["name"]]
             pg = geom.get(pe["model"]) or {}
-            at = (px + side * (PIN_LEAD + j * PIN_PITCH), py)
+            at = (px, py - PIN_LEAD - j * PIN_PITCH) if bottom else \
+                (px + side * (PIN_LEAD + j * PIN_PITCH), py)
             angle = 0.0 if len(pg) != 2 else \
                 _angle_for({"axis": "vertical", "bottom_pin": m["far_pin"]}, pg)
             origin = _anchor(geom, pe["model"], m["near_pin"], at, angle)
             pos[m["name"]], angles[m["name"]] = origin, angle
             _, yb = _pin_at(geom, pe["model"], m["far_pin"], origin, angle)
-            reach = abs(at[0]) + 1.0
-            if side < 0:
-                left = max(left, reach)
-            else:
-                right = max(right, reach)
+            if not bottom:
+                reach = abs(at[0]) + 1.0
+                if side < 0:
+                    left = max(left, reach)
+                else:
+                    right = max(right, reach)
             down = max(down, -yb + 1.0)
     return pos, angles, left, right, up, down
 
@@ -1553,11 +1644,13 @@ def _cluster_block(members: list, groups: dict, index: dict, parts: dict | None 
 
 def _arrange(names: list, sections: dict, order: list, row2: list, placed: list,
              geom: dict, layout: dict, groups: dict, measure=None,
-             boxes: dict | None = None) -> tuple:
+             boxes: dict | None = None, sides: dict | None = None) -> tuple:
     """Lay the sheet out one frame per section, the rail of each power section across the
     top of its frame and its clusters beneath, the sections in two rows as _section_plan
     puts them. Returns ({name: (x, y)}, [(title, x0, y0, x1, y1)], {name: angle}); the
     angle is given for every part placed by its pins, and the caller leaves those alone.
+    A row's frames share one top, high enough for whatever rises above the rail lines
+    (an IC placed by its VIN pin has its body above the line).
     """
     parts = {e["name"]: e for e in placed}
     index = {n: i for i, n in enumerate(names)}
@@ -1568,53 +1661,59 @@ def _arrange(names: list, sections: dict, order: list, row2: list, placed: list,
     first = [t for t in order if t in by_sec and t not in row2]
     second = [t for t in row2 if t in by_sec]
     second += [t for t in sorted(by_sec) if t not in first and t not in second]
+
+    def section_block(title):
+        """One section on its own, its rail line at y = 0: (block, angles, width, depth, rise)."""
+        members = by_sec[title]
+        lay = layout.get(title)
+        block, block_angles, w, depth, rise = {}, {}, 0.0, 0.0, 0.0
+        if lay:
+            block, block_angles, w, depth, rise = _rail_block(lay, parts, geom, boxes, sides)
+            # ICs with parts on their pins that are not in the rail -- the controller,
+            # a regulator -- are blocks of their own beneath it, one after another
+            bx = 0.0
+            for ic, hang in (lay.get("periphery") or {}).items():
+                if ic in block:
+                    continue
+                bpos, bang, bl, br, bu, bd = _ic_block(ic, hang, parts, geom, boxes, sides)
+                top = -depth - (BAND_GAP if block else 0.0)
+                origin = (_snap(bx + bl), _snap(top - bu))
+                block[ic] = origin
+                for n, (dx, dy) in bpos.items():
+                    block[n] = (origin[0] + dx, origin[1] + dy)
+                block_angles[ic] = 0.0
+                block_angles.update(bang)
+                bx += bl + br + CLUSTER_GAP
+                w = max(w, bx - CLUSTER_GAP)
+                depth = max(depth, -(top - bu - bd))
+        rest = [n for n in members if n not in block]
+        if rest:
+            cpos, cw, cd = _cluster_block(rest, groups, index, parts, geom, boxes)
+            drop = depth + BAND_GAP if block else 0.0
+            for n, (cx, cy) in cpos.items():
+                block[n] = (cx, cy - drop)
+            w, depth = max(w, cw), drop + cd
+        width = max(w, measure(title)) if measure is not None else w
+        return block, block_angles, width, depth, rise
+
     pos, angles, frames = {}, {}, []
-    for titles, y_base in ((first, 0.0), (second, None)):
-        if y_base is None:
-            lowest = min((f[2] for f in frames), default=0.0)
-            y_base = lowest - TB_ROW_H * 2
+    y_top = 0.0                                       # where the current row's frames begin
+    for titles in (first, second):
+        blocks = [(title, *section_block(title)) for title in titles]
+        if not blocks:
+            continue
+        rise = max(b[5] for b in blocks)
+        y_base = _snap(y_top - rise)                  # the row's rail lines, on the grid
         x = 0.0
-        for title in titles:
-            members = by_sec[title]
-            lay = layout.get(title)
-            block, block_angles, w, depth = {}, {}, 0.0, 0.0
-            if lay:
-                block, block_angles, w, depth = _rail_block(lay, parts, geom, boxes)
-                # ICs with parts on their pins that are not in the rail -- the controller,
-                # a regulator -- are blocks of their own beneath it, one after another
-                bx = 0.0
-                for ic, hang in (lay.get("periphery") or {}).items():
-                    if ic in block:
-                        continue
-                    bpos, bang, bl, br, bu, bd = _ic_block(ic, hang, parts, geom, boxes)
-                    top = -depth - (BAND_GAP if block else 0.0)
-                    origin = (bx + bl, top - bu)
-                    block[ic] = origin
-                    for n, (dx, dy) in bpos.items():
-                        block[n] = (origin[0] + dx, origin[1] + dy)
-                    block_angles[ic] = 0.0
-                    block_angles.update(bang)
-                    bx += bl + br + CLUSTER_GAP
-                    w = max(w, bx - CLUSTER_GAP)
-                    depth = max(depth, -(top - bu - bd))
-            rest = [n for n in members if n not in block]
-            if rest:
-                cpos, cw, cd = _cluster_block(rest, groups, index, parts, geom, boxes)
-                drop = depth + BAND_GAP if block else 0.0
-                for n, (cx, cy) in cpos.items():
-                    block[n] = (cx, cy - drop)
-                w, depth = max(w, cw), drop + cd
+        for title, block, block_angles, width, depth, _ in blocks:
             for n, (bx, by) in block.items():
                 pos[n] = (x + bx, y_base + by)
             angles.update(block_angles)
-            width = max(w, measure(title)) if measure is not None else w
             frames.append((title, x - SEC_PAD, y_base - depth - SEC_PAD,
-                           x + width + SEC_PAD, y_base + SEC_PAD))
-            x += width + 2 * SEC_PAD + SEC_GAP
+                           x + width + SEC_PAD, y_top + SEC_PAD))
+            x = _snap(x + width + 2 * SEC_PAD + SEC_GAP)  # the next frame starts on the grid
+        y_top = _snap(min(f[2] for f in frames) - TB_ROW_H * 2)
     return pos, frames, angles
-
-
-
 
 
 def _tb_section(name: str) -> str:

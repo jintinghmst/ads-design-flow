@@ -109,9 +109,19 @@ library=..., cell=...)`.
 5. `build_schematic` with the parts of the record: each component with its ADS symbol
    (`model`, library:cell), pins, and the fields `MPN`, `Manufacturer`, `LCSC`. Fix every entry
    in `without_mpn`. A substitution updates the part selection with a `change`.
-6. `arrange_schematic`: redraws the sheet the way a reader expects a converter drawn (the
+6. `fetch_part_data` "pinout" for every IC that has no ADS symbol (the controller, the
+   power stages, the bias regulators): fetch its datasheet, then declare EVERY pin of its
+   pin table -- number, datasheet name, group (`vin`, `supply`, `in`; `sw`, `boot`, `out`;
+   `gnd`, `nc`) and the verbatim table row with its page. The symbol is then drawn with
+   all its pins grouped by function and the rail straight through VIN and SW. Read
+   `pins_left_open` against the datasheet: a power stage's VIN, SW and PGND pins must all
+   be connected, and an unused input is tied the way the datasheet says; fix those in the
+   schematic now, not later. `without_pinout` names what is still drawn generically.
+7. `arrange_schematic`: redraws the sheet the way a reader expects a converter drawn (the
    power path as a rail through each stage, banks under their rails, each IC's parts at its
-   pins), checks the netlist is unchanged, and renders it. Look at the picture.
+   pins), checks the netlist is unchanged, and renders it. A rail that "bends through the
+   IC" means the schematic's pin numbers are not the datasheet's (the `hint` says so):
+   that is a schematic error, not a drawing one. Look at the picture.
 
 ## Stage 3: schematic simulation and review
 

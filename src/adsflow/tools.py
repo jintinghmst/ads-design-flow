@@ -108,6 +108,30 @@ def pin_positions(project_dir: str) -> dict:
     return {"pins": open_backend(project_dir).pin_positions()}
 
 
+def _pinouts_for(components: list) -> dict:
+    """{ref: Pinout} for every part with more than two pins whose MPN has a declared
+    pinout in the parts cache."""
+    out = {}
+    for c in components:
+        mpn = (c.fields or {}).get("MPN")
+        if mpn and len(c.pins) > 2:
+            po = partdata.pinout(mpn)
+            if po:
+                out[c.ref] = po
+    return out
+
+
+def _pins_left_open(pinouts: dict, connected: dict) -> dict:
+    """{ref: ["25 VIN", ...]}: the declared pins the schematic leaves open, NC excepted."""
+    from .core import pinout
+    out = {}
+    for ref, po in pinouts.items():
+        left = pinout.unconnected(po, list(connected.get(ref) or []))
+        if left:
+            out[ref] = [f"{q.number} {q.name}" for q in left]
+    return out
+
+
 def build_schematic(project_dir: str, components: list, connections: list) -> dict:
     """Draw (or redraw) the schematic. Allowed from stage 2 (accepted specification).
     components: [{ref, value, model (library:cell), fields {MPN, Manufacturer, LCSC, ...},
@@ -123,7 +147,10 @@ def build_schematic(project_dir: str, components: list, connections: list) -> di
     pin instead; ground ends on a GROUND symbol.
     A part ADS has no symbol for (a controller, a power stage) gets a generated rectangular
     symbol with its pins, listed in ``generated_symbols``: a placeholder for drawing and
-    connectivity, never a model."""
+    connectivity, never a model. Where the part's MPN has a declared pinout
+    (``fetch_part_data`` "pinout"), the symbol is drawn from it with every datasheet pin,
+    grouped by function, and ``pins_left_open`` lists the declared pins nothing connects
+    to; ``without_pinout`` names the ICs still drawn generically."""
     design.require_stage(project_dir, 2)
     comps = [Component(c["ref"], c.get("value", ""), dict(c.get("fields") or {}),
                        [Pin(**p) for p in c.get("pins") or []], c.get("model", ""),
@@ -131,8 +158,18 @@ def build_schematic(project_dir: str, components: list, connections: list) -> di
                        None if c.get("angle") is None else float(c["angle"]))
              for c in components]
     missing = sorted(c.ref for c in comps if not c.fields.get("MPN"))
-    out = open_backend(project_dir).build_schematic(comps, [tuple(x) for x in connections])
-    return out | {"without_mpn": missing, "next": design.status(project_dir)["next"]}
+    pinouts = _pinouts_for(comps)
+    out = open_backend(project_dir).build_schematic(comps, [tuple(x) for x in connections],
+                                                    pinouts=pinouts)
+    connected = {c.ref: {p.number for p in c.pins if p.net} for c in comps}
+    for ref, pin, _ in connections:
+        connected.setdefault(ref, set()).add(str(pin))
+    return out | {"without_mpn": missing,
+                  "pinouts": {r: po.source for r, po in pinouts.items()},
+                  "without_pinout": sorted(c.ref for c in comps if len(c.pins) > 2
+                                           and c.ref not in pinouts and not c.ref.upper().startswith("J")),
+                  "pins_left_open": _pins_left_open(pinouts, connected),
+                  "next": design.status(project_dir)["next"]}
 
 
 def set_part_fields(project_dir: str, ref: str, fields: dict) -> dict:
@@ -147,11 +184,20 @@ def set_part_fields(project_dir: str, ref: str, fields: dict) -> dict:
 
 def fetch_part_data(action: str, mpn: str = "", role: str = "", lcsc: str = "", url: str = "",
                     pdf_path: str = "", values: list | None = None, project_dir: str = "",
-                    iteration: int | None = None, overwrite: bool = False, refresh: bool = False) -> dict:
+                    iteration: int | None = None, overwrite: bool = False, refresh: bool = False,
+                    pins: list | None = None, hand: bool = False) -> dict:
     """Manufacturer data per MPN in the user's cache. Actions:
     fetch (download the datasheet: mpn, role, optional lcsc/url/pdf_path),
     record (keep values only with a verbatim quote from the cited page: values [{field, value,
     page, quote, note}]), model (ESR/ESL/C from a vendor capacitor netlist),
+    pinout (declare EVERY pin of an IC from its datasheet's pin table, so its schematic
+    symbol can be drawn with the pins grouped by function: pins [{number, name, group, page,
+    quote}], group one of vin, supply, in (drawn on the left), sw, boot, out (right), gnd, nc
+    (bottom); the quote must be the verbatim table row naming the pin and its name; the
+    exposed pad is declared with the number its footprint gives it and the row that says
+    PAD. ``hand=true`` declares without a datasheet and the record says so. All pins or
+    nothing. Every schematic drawn afterwards uses the symbol; a stage IC without one fails
+    the rail check, and ``pins_left_open`` lists the declared pins the schematic leaves open),
     apply (project_dir: copy every recorded value into iteration<N>/sim/inputs/buck_design.json
     for the schematic parts with that MPN; sourced entries are kept unless ``overwrite``),
     status (what is recorded and missing: mpn, or project_dir for every schematic part)."""
@@ -161,6 +207,10 @@ def fetch_part_data(action: str, mpn: str = "", role: str = "", lcsc: str = "", 
         if not values:
             raise ValueError("record needs values")
         return partdata.record(mpn, values)
+    if action == "pinout":
+        if not pins:
+            raise ValueError("pinout needs pins")
+        return partdata.record_pinout(mpn, pins, hand)
     if action == "model":
         return partdata.model(mpn)
     if action == "status":
@@ -169,7 +219,7 @@ def fetch_part_data(action: str, mpn: str = "", role: str = "", lcsc: str = "", 
         return partdata.part(mpn)
     if action == "apply":
         return _apply_part_data(project_dir, iteration, overwrite)
-    raise ValueError("action must be fetch, record, model, apply or status")
+    raise ValueError("action must be fetch, record, model, pinout, apply or status")
 
 
 def _apply_part_data(project_dir: str, iteration: int | None, overwrite: bool) -> dict:
@@ -255,7 +305,11 @@ def arrange_schematic(project_dir: str, iteration: int | None = None) -> dict:
     clusters, a frame per section. The sections, the power path and the banks are
     derived from the netlist and from the suite's own inputs (which name the power
     stage's VIN and SW pins, the inductor and every bank capacitor); ``notes`` says what
-    was taken from the records and what was guessed. The netlist is not changed, and that
+    was taken from the records and what was guessed. Every IC whose MPN has a declared
+    pinout (``fetch_part_data`` "pinout") is drawn from it: all its datasheet pins,
+    grouped by function, the rail entering at VIN and leaving at SW; ``without_pinout``
+    names the ICs still drawn generically, and a power stage among them fails the rail
+    check. The netlist is not changed, and that
     is checked: ``netlist_identical`` compares every pin's net before and after. Then the
     drawing is read back out of ADS, checked and rendered: ``picture`` and ``review``
     land in iteration<N>/sim/figures. A redraw changes the schematic's fingerprint, so a
@@ -269,29 +323,51 @@ def arrange_schematic(project_dir: str, iteration: int | None = None) -> dict:
         raise SimulationUnavailable("arranging a schematic needs a backend that draws one: Keysight ADS")
     before = designnet.load(backend)
     ctx = buck.context(project_dir, iteration)
-    decl = declare.derive(before, ctx.d)
     comps = list(backend.components().values())
+    pinouts = _pinouts_for(comps)
+    decl = declare.derive(before, ctx.d, pinouts)
     for c in comps:
         c.x = c.y = c.angle = None
-    drawn = backend.build_schematic(comps, [], arrange=decl.as_request())
+    drawn = backend.build_schematic(comps, [], arrange=decl.as_request(), pinouts=pinouts)
     after = designnet.load(backend)
     identical = ({r: dict(c.pins) for r, c in before.components.items()}
                  == {r: dict(c.pins) for r, c in after.components.items()})
     from .backend.ads.session import placed_of
+    from .core import pinout
     placed = placed_of(comps, kinds=decl.kinds)
     geom = backend.read_schematic_sheet()
-    rep = sheetreview.assess(geom, placed, decl.sections, decl.groups, decl.spine)
+    rep = sheetreview.assess(geom, placed, decl.sections, decl.groups, decl.spine, pinouts=pinouts)
     out = ctx.F.figures
     rep["picture"] = str(sheetview.render(geom, out / "schematic.png", f"schematic: {rep['verdict']}"))
     rep["review"] = str(out / "schematic_review.json")
     rep["netlist_identical"] = identical
     rep["declared"] = decl.notes
     rep["sections"] = sorted(set(decl.sections.values()))
+    # the symbols: which ICs are drawn from a declared pinout, where it came from, and
+    # the pins it shows open -- the finding a full-pin symbol exists to make visible
+    connected = {c.ref: {p.number for p in c.pins if p.net} for c in comps}
+    rep["pinouts"] = {r: {"source": po.source, "sourced": po.sourced, "pins": len(po.pins)}
+                      for r, po in pinouts.items()}
+    rep["without_pinout"] = sorted(c.ref for c in comps if len(c.pins) > 2 and c.ref not in pinouts
+                                   and not c.ref.upper().startswith("J"))
+    rep["pins_left_open"] = _pins_left_open(pinouts, connected)
+    # a rail that bends through an IC has one of two causes, and the fault names which
+    for f in rep.get("parts_off_their_rail") or []:
+        if f.get("fault", "").startswith("rail bends through the IC"):
+            f["hint"] = ("its schematic pin numbers are not the datasheet's: see the declared notes"
+                         if f["ref"] in pinouts else "declare its pinout (fetch_part_data pinout)")
+    # what was used, kept with the iteration: the declaration a later reader sees is
+    # the one this drawing was made from, not whatever the cache holds by then
+    (ctx.F.inputs / "pinouts.json").write_text(json.dumps(
+        {r: {"mpn": po.mpn} | pinout.as_record(po) for r, po in sorted(pinouts.items())},
+        indent=1, ensure_ascii=False), encoding="utf-8")
     Path(rep["review"]).write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
     lists = ("parts_outside_any_frame", "frames_that_overlap", "labels_on_top_of_each_other",
-             "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice")
+             "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice",
+             "symbol_faults")
     return {k: rep.get(k) for k in ("verdict", "readable", "netlist_identical", "picture", "review",
-                                    "parts", "wire_segments", "sections", "declared")} | {
+                                    "parts", "wire_segments", "sections", "declared", "pinouts",
+                                    "without_pinout", "pins_left_open")} | {
         "problems": {k: rep[k] for k in lists if rep.get(k)},
         "drawn": {k: v for k, v in drawn.items() if k in ("frames", "wired_nets", "labelled_nets",
                                                           "unroutable_nets", "crowded_pins")},

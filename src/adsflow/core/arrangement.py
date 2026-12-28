@@ -298,6 +298,19 @@ def faults(pins: dict[str, dict[str, list]], layout: dict, tol: float = 0.01) ->
             if not boxy and (abs(left[1] - right[1]) > tol or right[0] <= left[0]):
                 bad.append({"ref": s["name"], "fault": "spine part not lying left to right",
                             "section": section})
+            if s.get("kind") == "IC":
+                # The rail passes through an IC in at VIN and out at SW. A symbol drawn
+                # from a declared pinout puts the two level, on the rail line; one with
+                # its pins alternated by number has them wherever they fell, and the
+                # rail bends through the body. Declaring the pinout is the fix.
+                if abs(left[1] - right[1]) > tol:
+                    bad.append({"ref": s["name"], "fault": "rail bends through the IC: its VIN "
+                                "and SW pins are at different heights", "section": section})
+                if rail_y is None:
+                    rail_y = left[1]
+                elif abs(left[1] - rail_y) > tol:
+                    bad.append({"ref": s["name"], "fault": "IC's rail pins off the rail line",
+                                "section": section})
             if not boxy:
                 if rail_y is None:
                     rail_y = left[1]

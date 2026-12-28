@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from . import pinout as po_mod
 from .orient import is_ground
 
 RAIL_FANOUT = 8        # a net on this many pins or more is a rail
@@ -51,9 +52,12 @@ def _fanout(design) -> dict[str, int]:
     return {net: len(pins) for net, pins in design.nets.items()}
 
 
-def derive(design, inputs: dict | None = None) -> Declarations:
-    """Sections, spines and groups for ``design`` (a ``designnet.Design``)."""
+def derive(design, inputs: dict | None = None, pinouts: dict | None = None) -> Declarations:
+    """Sections, spines and groups for ``design`` (a ``designnet.Design``). ``pinouts`` is
+    {ref: pinout.Pinout} for the ICs with a declared pinout: their VIN is the one the
+    datasheet names, ahead of what the suite's inputs say, and a disagreement is noted."""
     comps = design.components
+    pinouts = pinouts or {}
     fan = _fanout(design)
     rails = {n for n, k in fan.items() if k >= RAIL_FANOUT and not is_ground(n)}
     refs = (inputs or {}).get("refs") or {}
@@ -81,7 +85,31 @@ def derive(design, inputs: dict | None = None) -> Declarations:
                 if net in comps[ind].pins.values() and not is_ground(net) and net not in rails:
                     far = next(v for v in comps[ind].pins.values() if v != net)
                     vin_pin = None
-                    if named_ic and (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)) \
+                    po = pinouts.get(ic)
+                    if po is not None:
+                        pv, _ = po_mod.rail_pins(po, list(comps[ic].pins))
+                        if pv is not None and pv == str(pin):
+                            # the datasheet's VIN pin is the one the inductor is on: the
+                            # schematic's pin numbers are not the datasheet's. Said, and
+                            # the rail is found the old way so the sheet still draws.
+                            notes.append(f"{ic}: the inductor is on pin {pin}, which the pinout "
+                                         f"calls {po.by_number()[str(pin)].name}: the schematic's "
+                                         f"pin numbers do not match the {po.mpn} datasheet")
+                            pv = None
+                        if pv is not None:
+                            vin_pin = pv
+                            notes.append(f"{ic}: VIN is pin {pv} and SW pin {pin}, from its "
+                                         f"declared pinout ({po.source})")
+                            said = str(refs.get("ic_vin") or "")
+                            if said and said != pv and named_ic and \
+                                    (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)):
+                                notes.append(f"{ic}: the suite's inputs say VIN is pin {said}; "
+                                             f"the pinout says {pv}, which is used")
+                        q = po.by_number().get(str(pin))
+                        if q is not None and q.group not in ("sw", "vin"):
+                            notes.append(f"{ic}: the inductor is on pin {pin}, which the pinout "
+                                         f"calls {q.name} ({q.group}), not a switch-node pin")
+                    if vin_pin is None and named_ic and (ic == named_ic or mpn_of(ic) == mpn_of(named_ic)) \
                             and refs.get("ic_vin") in comps[ic].pins:
                         vin_pin = str(refs["ic_vin"])
                         notes.append(f"{ic}: VIN is pin {vin_pin} and SW pin {pin}, "

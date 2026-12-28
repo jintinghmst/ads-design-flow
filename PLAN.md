@@ -314,6 +314,42 @@ decides which side a part hangs on and where the rail goes in and out. The pinou
 the datasheet; the part record can carry it. That is the next item, and the renderer that
 still draws every symbol as a box is the one after.
 
+**1.9 IC symbols from declared pinouts. DONE; the renderer is the next lever.**
+The generated symbol alternated pins by number. Now every IC's pinout is declared: each
+pin's number, datasheet name and function group -- `vin`, `supply`, `in` on the left,
+`sw`, `boot`, `out` on the right, `gnd`, `nc` along the bottom -- recorded in the parts
+cache by MPN with the page and the verbatim pin-table row it comes from, checked the same
+way the electrical values are (`partdata.record_pinout`, `fetch_part_data` "pinout").
+`core/pinout.py` plans the symbol from the declaration in numbers only: VIN first on the
+left and SW first on the right, level, so the rail runs straight through; a hand-drawn
+pitch of one unit, two under a pin whose row carries parts on the sheet (the session
+says which, from the arrangement); runs of one name (six VINs, ten PGNDs) named once
+along the bottom; numbers outside, names inside. The worker draws exactly that plan, and
+`symbol_faults` reads the pins back off the sheet and judges them against it. Every
+datasheet pin is drawn, connected or not: a symbol that shows only the pins the
+schematic uses hides the ones it does not.
+
+Measured on the project's own `vrm` cell, ADS 2026, all five ICs from sourced pinouts
+(MP2888A and TDA21472 41 pins each, TPS62125 9, TLV70233 5): symbol faults none, the
+netlist identical pin for pin, the rail straight through both power stages into their
+inductors, the bootstrap at BOOT, the bypass capacitors at VDRV and VCC on the left, the
+controller's parts at its pins on both sides. The verdict is **not readable**, and that
+is the finding: the TPS62125 in the schematic has VIN on pin 1 and SW on pin 2, which
+in the datasheet are GND and VIN, so with the datasheet's symbol the rail bends through
+the body. `pins_left_open` found the rest of what a full-pin symbol exists to show: each
+power stage has five of its six VIN pins, nine of its ten SW pins and nine of its ten
+PGND pins open; the controller's CS3-CS10 are open where the datasheet says to short
+unused CS pins to AGND or CSSUM; the TLV70233's OUT (pin 5) is open because the
+schematic put the 3.3 V rail on pin 3, which is EN. Those are netlist errors the
+arrangement must not fix (it keeps the netlist identical by design); they go back to
+stage 2.
+
+**What the picture says next.** The renderer. It draws every symbol as a box -- the pin
+names and numbers that now exist on the symbols are invisible in the PNG -- and every
+wire as the diagonal of its bounding box, because `read_sheet` gets no points off an ADS
+`Line` shape; an L-shaped route therefore renders as a slash that is not on the sheet.
+Reading wire points back and drawing glyphs, names, numbers and values is the next item.
+
 **Ceiling, stated plainly.** Symbol shapes belong to the ADS library and routing to its
 router. The achievable outcome is a competently arranged ADS schematic, not something that
 looks hand-drawn.

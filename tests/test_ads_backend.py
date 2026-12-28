@@ -341,12 +341,19 @@ def test_a_fresh_project_draws_a_sheet_with_no_cells(tmp_path):
 def test_a_schematic_is_arranged_from_derived_declarations(tmp_path):
     """The deliverable path through the engine: a stage with an inductor on its SW pin, a
     bank, a controller with an RC at one pin, declared by declare.derive and drawn by
-    build_schematic(arrange=...). The netlist read back is the one given, every check
-    reads clean off the drawing, and the frames are there."""
+    build_schematic(arrange=...). The stage has a declared pinout, so its symbol shows
+    every datasheet pin with VIN level with SW and the rail runs straight through it;
+    the controller has none and keeps the generic symbol. The netlist read back is the
+    one given, every check reads clean off the drawing, and the frames are there."""
     from adsflow.backend.api import Component, Pin
-    from adsflow.core import declare, designnet, sheetreview
+    from adsflow.core import declare, designnet, pinout, sheetreview
+    from adsflow.core.pinout import Pin as PPin
     from adsflow.backend.ads.session import placed_of
     b = open_backend(_project(tmp_path))
+    stage = pinout.Pinout("DRMOS", [PPin("1", "VIN", "vin"), PPin("2", "SW", "sw"), PPin("3", "PGND", "gnd"),
+                                    PPin("4", "BOOT", "boot"), PPin("5", "PWM", "in"), PPin("6", "TOUT", "out")],
+                          "DRMOS datasheet", True)
+    pinouts = {"U2": stage}
     pins = lambda d: [Pin(k, "", v) for k, v in d.items()]
     comps = [Component("U2", "DRMOS", {"MPN": "DRMOS"}, pins({"1": "VIN", "2": "SW", "3": "GND", "4": "BOOT", "5": "PWM"}), "vrm_lib:DRMOS"),
              Component("L1", "160 nH", {}, pins({"1": "SW", "2": "VOUT"}), "ads_rflib:L"),
@@ -360,18 +367,63 @@ def test_a_schematic_is_arranged_from_derived_declarations(tmp_path):
         comps.append(Component(f"CI{i}", "22 uF", {}, pins({"1": "VIN", "2": "GND"}), "ads_rflib:C"))
         comps.append(Component(f"CO{i}", "22 uF", {}, pins({"1": "VOUT", "2": "GND"}), "ads_rflib:C"))
     comps.append(Component("J1", "", {}, pins({"1": "VIN", "2": "GND"}), "vrm_lib:HDR2"))
-    b.build_schematic(comps, [])                               # first as the agent would: a grid
+    b.build_schematic(comps, [], pinouts=pinouts)              # first as the agent would: a grid
     before = designnet.load(b)
     decl = declare.derive(before, {"refs": {"ic": "U2", "ic_vin": "1", "ic_sw": "2", "inductor": "L1",
-                                             "cin": [f"CI{i}" for i in range(9)], "cout": [f"CO{i}" for i in range(9)]}})
+                                             "cin": [f"CI{i}" for i in range(9)], "cout": [f"CO{i}" for i in range(9)]}},
+                          pinouts)
     assert decl.spine["Phase 1"][0] == {"name": "U2", "left_pin": "1", "right_pin": "2"}
+    assert any("from its declared pinout" in n for n in decl.notes)
     for c in comps:
         c.x = c.y = c.angle = None
-    drawn = b.build_schematic(comps, [], arrange=decl.as_request())
+    drawn = b.build_schematic(comps, [], arrange=decl.as_request(), pinouts=pinouts)
     assert drawn["frames"] == len(set(decl.sections.values()))
+    assert {g["ref"]: g.get("from") for g in drawn["generated_symbols"]} ==         {"U2": "declared pinout", "U1": None, "J1": None}, "the stage from its pinout, the rest generically"
     after = designnet.load(b)
     assert {r: dict(c.pins) for r, c in before.components.items()} == {r: dict(c.pins) for r, c in after.components.items()}
     geom = b.read_schematic_sheet()
-    rep = sheetreview.assess(geom, placed_of(comps, kinds=decl.kinds), decl.sections, decl.groups, decl.spine)
+    rep = sheetreview.assess(geom, placed_of(comps, kinds=decl.kinds), decl.sections, decl.groups, decl.spine,
+                             pinouts=pinouts)
     assert rep["verdict"] == "readable", rep["verdict"]
-    assert rep["parts_off_their_rail"] == []
+    assert rep["parts_off_their_rail"] == [] and rep["symbol_faults"] == []
+    # the rail is straight: VIN, SW and the inductor's near pin at one height; and the
+    # declared pin nothing connects to is on the sheet, open
+    u2, l1 = geom["pins"]["U2"], geom["pins"]["L1"]
+    assert abs(u2["1"][1] - u2["2"][1]) < 1e-6 and abs(l1["1"][1] - u2["2"][1]) < 1e-6
+    assert "6" in u2
+
+
+@pytest.mark.ads
+def test_a_declared_pinout_is_drawn_as_planned_and_read_back_so(tmp_path):
+    """The symbol generated from a declared pinout carries every declared pin where the
+    plan put it, connected or not; a second build regenerates it without stacking; the
+    net name of a pin leaves it outward; and the netlist is the one given."""
+    from adsflow.backend.api import Component, Pin
+    from adsflow.core import pinout
+    from adsflow.core.pinout import Pin as PPin
+    b = open_backend(_project(tmp_path))
+    po = pinout.Pinout("CTRL", [PPin("1", "VCC", "supply"), PPin("2", "PWM1", "out"), PPin("3", "COMP", "in"),
+                                PPin("4", "FB", "in"), PPin("5", "AGND", "gnd"), PPin("6", "PGND", "gnd"),
+                                PPin("7", "EN", "in"), PPin("8", "PGOOD", "out")], "CTRL datasheet", True)
+    pins = lambda d: [Pin(k, "", v) for k, v in d.items()]
+    comps = [Component("U1", "CTRL", {"MPN": "CTRL"}, pins({"1": "V3P3", "2": "PWM", "3": "COMP", "4": "FB", "5": "GND"}),
+                       "vrm_lib:CTRL", 0.0, 0.0),
+             Component("RC", "10 kOhm", {}, pins({"1": "COMP", "2": "CMID"}), "ads_rflib:R", -12.0, -2.0),
+             Component("CC", "1 nF", {}, pins({"1": "CMID", "2": "GND"}), "ads_rflib:C", -16.0, -2.0)]
+    for _ in range(2):                                   # the second build regenerates the symbol
+        drawn = b.build_schematic(comps, [], pinouts={"U1": po})
+    assert [g["from"] for g in drawn["generated_symbols"]] == ["declared pinout"]
+    geom = b.read_schematic_sheet()
+    xy = geom["pins"]["U1"]
+    assert set(xy) == {str(n) for n in range(1, 9)}, "every declared pin, connected or not"
+    assert pinout.symbol_faults(xy, po) == []
+    plan = pinout.plan_pins(pinout.symbol_plan(po))
+    ox, oy = xy["1"][0] - plan["1"][0], xy["1"][1] - plan["1"][1]
+    for n, (px, py) in plan.items():
+        assert abs(xy[n][0] - ox - px) < 1e-6 and abs(xy[n][1] - oy - py) < 1e-6, f"pin {n}"
+    # VCC's label stub leaves its pin to the left, the way the pin faces (read_sheet
+    # gives a wire as its bounding box, [x1, y1, x2, y2])
+    x, y = xy["1"]
+    assert [x - 0.5, y, x, y] in [[round(v, 6) for v in w] for w in geom["wires"] if len(w) == 4]
+    read = {p.number: p.net for p in b.components()["U1"].pins if p.net}
+    assert read == {"1": "V3P3", "2": "PWM", "3": "COMP", "4": "FB", "5": "GND"}

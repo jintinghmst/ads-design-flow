@@ -77,8 +77,10 @@ class FakeBackend:
         return nets
 
     # ── editing ──
-    def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]]) -> dict:
-        """``wires``: (ref, pin number, net). Replaces the stored schematic."""
+    def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]],
+                        arrange: dict | None = None, pinouts: dict | None = None) -> dict:
+        """``wires``: (ref, pin number, net). Replaces the stored schematic; nothing is
+        drawn, so an arrangement or a pinout changes nothing here."""
         by_ref = {c.ref: c for c in components}
         for ref, pin, net in wires:
             if ref not in by_ref:

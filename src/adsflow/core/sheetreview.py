@@ -22,18 +22,21 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import arrangement, orient, sheetview
+from . import arrangement, orient, pinout, sheetview
 from . import simsheet as ss
 from .circuit import SimulationUnavailable
 
 
 def assess(geom: dict, placed: list[dict], sections: dict, groups: dict,
-           spine: dict | None = None, aligned: dict | None = None) -> dict:
+           spine: dict | None = None, aligned: dict | None = None,
+           pinouts: dict | None = None) -> dict:
     """Every check the project has for a drawn sheet, against ``geom`` as read back.
 
     ``placed`` is the circuit as rendered for the backend (names, kinds, pins), from which
     the arrangement and the orientation intent are derived exactly as the backend derived
     them; the checks then compare the drawing with that, not the drawing with itself.
+    ``pinouts`` ({ref: pinout.Pinout}) are the declarations the ICs' symbols were drawn
+    from; each symbol is read back off the sheet and judged against its declaration.
     """
     layout = arrangement.plan(placed, spine or {}, sections)
     intent = orient.plan(placed, layout)
@@ -41,9 +44,12 @@ def assess(geom: dict, placed: list[dict], sections: dict, groups: dict,
     rep["repeat_alignment"] = aligned or {}
     rep["wire_segments"] = len(geom.get("wires") or [])
     rep["labels_on_top_of_each_other"] = rep.get("labels_on_top_of_each_other") or []
+    rep["symbol_faults"] = [{"ref": ref} | f for ref, po in sorted((pinouts or {}).items())
+                            for f in pinout.symbol_faults((geom.get("pins") or {}).get(ref) or {}, po)]
     problems = []
     for key in ("parts_outside_any_frame", "frames_that_overlap", "labels_on_top_of_each_other",
-                "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice"):
+                "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice",
+                "symbol_faults"):
         if rep.get(key):
             problems.append(f"{key}: {len(rep[key])}")
     una = (aligned or {}).get("repeat_parts_unaligned") or []

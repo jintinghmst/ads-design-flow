@@ -14,18 +14,38 @@ from adsflow.backend.api import Component, Pin
 from adsflow.core import arrangement as ar
 from adsflow.core import declare
 from adsflow.core import designnet
+from adsflow.core import pinout as po_mod
 from adsflow.core import sheetreview as sr
+from adsflow.core.pinout import Pin as PPin
+from adsflow.core.pinout import Pinout
 
 LYING = {"1": (0.0, 0.0), "2": (1.0, 0.0)}
 
+# the power stage's pinout as its datasheet gives it: VIN pin 1, SW pin 2, GND pin 3,
+# BOOT pin 4, PWM pin 5 -- declared, so its symbol is drawn with VIN level with SW
+STAGE = Pinout("DRMOS", [PPin("1", "VIN", "vin"), PPin("2", "SW", "sw"), PPin("3", "PGND", "gnd"),
+                         PPin("4", "BOOT", "boot"), PPin("5", "PWM", "in")], "DRMOS datasheet", True)
+PINOUTS = {"U2": STAGE}
+
 
 def _ic_geom(n_pins: int):
-    """Pins as _generate_symbol lays them: alternating left and right, two units apart."""
+    """Pins as _generate_symbol lays them without a declaration: alternating left and
+    right, two units apart."""
     out = {}
     for i in range(n_pins):
         left = i % 2 == 0
         out[str(i + 1)] = (-2.25 if left else 2.25, -(i // 2) * 2.0 - (0.0 if left else 1.0))
     return out
+
+
+def _planned(model: str, roomy=()):
+    """The stage's symbol as the session plans it and the worker draws it: pin
+    geometry, bounding box and the side of each pin."""
+    plan = po_mod.symbol_plan(STAGE, title=model, roomy=roomy)
+    xs = [q["x"] for q in plan["pins"]] + [plan["body"][0], plan["body"][2]]
+    ys = [q["y"] for q in plan["pins"]] + [plan["body"][1], plan["title_at"][1] + plan["title_h"]]
+    return (po_mod.plan_pins(plan), (min(xs), min(ys), max(xs), max(ys)),
+            {q["number"]: q["side"] for q in plan["pins"]})
 
 
 def _design():
@@ -119,7 +139,7 @@ def test_the_plan_hangs_each_ics_parts_from_its_pins():
 
 def _arranged():
     design = _design()
-    d = declare.derive(design, INPUTS)
+    d = declare.derive(design, INPUTS, PINOUTS)
     comps = [Component(r, "", c.fields, [Pin(k, "", v) for k, v in c.pins.items()],
                        "vrm_lib:" + r if len(c.pins) > 2 else "ads_rflib:R")
              for r, c in design.components.items()]
@@ -128,9 +148,13 @@ def _arranged():
     boxes = {e["model"]: (-1.25, -(len(e["pins"]) + 1) // 2 * 2.0, 1.25, 1.0)
              for e in placed if len(e["pins"]) > 2}
     layout = ar.plan(placed, d.spine, d.sections)
+    # the stage is drawn from its declared pinout, with room under the pins that
+    # carry parts, exactly as the session plans it
+    roomy = set(layout["Phase 1"]["periphery"].get("U2", {}))
+    geom["vrm_lib:U2"], boxes["vrm_lib:U2"], u2_sides = _planned("vrm_lib:U2", roomy)
     names = [e["name"] for e in placed]
     pos, frames, angles = wk._arrange(names, d.sections, d.order, d.row2, placed, geom,
-                                      layout, d.groups, boxes=boxes)
+                                      layout, d.groups, boxes=boxes, sides={"vrm_lib:U2": u2_sides})
     return design, d, placed, geom, layout, pos, frames, angles
 
 
@@ -159,9 +183,14 @@ def test_the_deliverable_is_drawn_as_a_rail_through_the_stage_with_banks_under_t
     assert set(pos) == {e["name"] for e in placed}
     pins = _pins(placed, geom, pos, angles, layout)
     assert ar.faults(pins, layout) == []
-    # the inductor follows the stage's SW pin, to its right; the bootstrap hangs at BOOT
+    # the rail runs straight: in at VIN, out at SW at the same height, on to the
+    # inductor to its right; the bootstrap hangs at BOOT
     assert pins["L1"]["1"][0] > pins["U2"]["2"][0]
+    assert abs(pins["U2"]["1"][1] - pins["U2"]["2"][1]) < 1e-6 and abs(pins["L1"]["1"][1] - pins["U2"]["2"][1]) < 1e-6
     assert abs(pins["CB1"]["1"][1] - pins["U2"]["4"][1]) < 1e-6
+    # the frame makes room for the body above the rail line, and the symbol read back
+    # is the one declared
+    assert po_mod.symbol_faults(pins["U2"], STAGE) == []
     # nine input capacitors under one node wrap into two rows of at most eight columns
     tops = sorted({round(pins[f"CI{i}"]["1"][1], 3) for i in range(9)})
     assert len(tops) == 2
@@ -175,8 +204,9 @@ def test_the_deliverable_is_drawn_as_a_rail_through_the_stage_with_banks_under_t
     # and the whole review agrees with the drawing, orientation included: the parts hung
     # from pins stand upright, and the per-part rule has to know that
     full = sr.assess({"parts": boxes, "pins": pins, "rects": rects, "texts": [], "wires": []},
-                     placed, d.sections, d.groups, d.spine)
+                     placed, d.sections, d.groups, d.spine, pinouts=PINOUTS)
     assert full["parts_drawn_the_wrong_way"] == [], full["parts_drawn_the_wrong_way"]
+    assert full["symbol_faults"] == []
     assert full["verdict"] == "readable", full["verdict"]
     seen = {}
     for ref, pp in pins.items():
@@ -196,3 +226,35 @@ def test_the_check_rejects_a_part_drawn_away_from_its_pin():
     far["RC"] = {"1": [pins["U1"]["3"][0] - 30.0, pins["U1"]["3"][1] - 7.0], "2": [pins["U1"]["3"][0] - 30.0, pins["U1"]["3"][1] - 8.0]}
     bad = ar.faults(far, lay)
     assert {b["fault"] for b in bad if b["ref"] == "RC"} == {"not on its pin's row", "too far from the pin it serves"}
+
+
+def test_a_stage_drawn_without_its_pinout_bends_the_rail_and_the_check_says_so():
+    """The generic symbol alternates pins by number: VIN and SW land at different
+    heights, the rail bends through the body, and the fault names the fix."""
+    design = _design()
+    d = declare.derive(design, INPUTS)
+    comps = [Component(r, "", c.fields, [Pin(k, "", v) for k, v in c.pins.items()],
+                       "vrm_lib:" + r if len(c.pins) > 2 else "ads_rflib:R")
+             for r, c in design.components.items()]
+    placed = placed_of(comps, kinds=d.kinds)
+    geom = {e["model"]: (_ic_geom(len(e["pins"])) if len(e["pins"]) > 2 else LYING) for e in placed}
+    boxes = {e["model"]: (-1.25, -(len(e["pins"]) + 1) // 2 * 2.0, 1.25, 1.0)
+             for e in placed if len(e["pins"]) > 2}
+    layout = ar.plan(placed, d.spine, d.sections)
+    names = [e["name"] for e in placed]
+    pos, frames, angles = wk._arrange(names, d.sections, d.order, d.row2, placed, geom,
+                                      layout, d.groups, boxes=boxes)
+    pins = _pins(placed, geom, pos, angles, layout)
+    bad = ar.faults(pins, layout)
+    assert [b["ref"] for b in bad] == ["U2"] and bad[0]["fault"].startswith("rail bends through the IC")
+
+
+def test_the_declared_pinout_names_the_rail_pins_and_a_disagreement_with_the_inputs():
+    d = declare.derive(_design(), INPUTS, PINOUTS)
+    assert d.spine["Phase 1"][0] == {"name": "U2", "left_pin": "1", "right_pin": "2"}
+    assert any("from its declared pinout (DRMOS datasheet)" in n for n in d.notes)
+    assert not any("inputs say" in n for n in d.notes)
+    said = {"refs": dict(INPUTS["refs"], ic_vin="4")}
+    d2 = declare.derive(_design(), said, PINOUTS)
+    assert d2.spine["Phase 1"][0]["left_pin"] == "1", "the datasheet's pin, not the inputs' guess"
+    assert any("the suite's inputs say VIN is pin 4; the pinout says 1" in n for n in d2.notes)

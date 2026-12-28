@@ -393,6 +393,68 @@ def part(mpn: str) -> dict:
     return _load(part_dir(mpn) / "part.json")
 
 
+def record_pinout(mpn: str, pins: list[dict], hand: bool = False) -> dict:
+    """Declare every pin of ``mpn``: [{number, name, group, page, quote, note?}], the
+    groups those of ``pinout.GROUPS``. A pin is kept only with a quote found verbatim on
+    its page of the cached datasheet that names the pin -- by its number, by a range
+    holding it, or as the exposed pad -- and carries its name; ``hand=True`` declares
+    without a datasheet, and the record says so. All or nothing: a symbol drawn from
+    half a declaration is wrong in the half it lacks."""
+    from . import pinout as po
+    d = part_dir(mpn)
+    meta = _load(d / "part.json")
+    text = d / "datasheet.txt"
+    pages: list[str] = []
+    if text.is_file():
+        pages = text.read_text(encoding="utf-8").split("=== page ")[1:]
+        pages = [p.split("===\n", 1)[1] if "===\n" in p else p for p in pages]
+    if not hand and not pages:
+        raise ValueError(f"{mpn}: fetch the datasheet first, or declare with hand=true")
+    doc = meta.get("document") or {}
+    label = " ".join(x for x in (meta.get("manufacturer"), mpn, "datasheet", doc.get("doc_id")) if x)
+    kept, rejected = [], []
+    for v in pins:
+        number, name = str(v.get("number", "")).strip(), str(v.get("name", "")).strip()
+        group = str(v.get("group", "")).strip()
+        page, quote = v.get("page"), _norm(str(v.get("quote", "")))
+        why = ""
+        if not number or not name:
+            why = "number and name are required"
+        elif group not in po.GROUPS:
+            why = f"group must be one of {list(po.GROUPS)}"
+        elif not hand:
+            if not isinstance(page, int) or not 1 <= page <= len(pages):
+                why = f"page must be 1..{len(pages)}"
+            elif len(quote) < 3 or quote not in _norm(pages[page - 1]):
+                why = f"quote not found verbatim on page {page}"
+            elif not po.pin_in_quote(quote, number):
+                why = f"the quote does not name pin {number}"
+            elif name.lower() not in quote.lower():
+                why = f"the quote does not contain the name {name}"
+        if why:
+            rejected.append({"number": number, "name": name, "reason": why})
+            continue
+        kept.append(po.Pin(number, name, group, None if hand else page, "" if hand else quote,
+                           str(v.get("note", ""))))
+    decl = po.Pinout(mpn, kept, "declared by hand, not quoted from a datasheet" if hand else label,
+                     not hand)
+    faults = po.check(decl)
+    if rejected or faults:
+        return {"mpn": mpn, "recorded": False, "rejected": rejected, "faults": faults}
+    meta.setdefault("mpn", mpn)
+    meta.setdefault("fields", {})
+    meta["pinout"] = po.as_record(decl)
+    _save(d / "part.json", meta)
+    return {"mpn": mpn, "recorded": True, "pins": len(kept), "sourced": not hand,
+            "sides": {k: [f"{q.number} {q.name}" for q in v] for k, v in po.sides(decl).items()}}
+
+
+def pinout(mpn: str):
+    """The declared pinout of ``mpn`` (a ``pinout.Pinout``), or None."""
+    from . import pinout as po
+    return po.load(part(mpn), mpn)
+
+
 # ── into a project's verification inputs ───────────────────────────────────
 
 # ── vendor model files ─────────────────────────────────────────────────────
@@ -585,5 +647,6 @@ def project_parts(project: str | Path) -> dict:
         role = rec.get("role")
         out[ref] = {"mpn": mpn, "cached": bool(rec.get("document")), "role": role,
                     "recorded": sorted(rec.get("fields", {})),
-                    "missing": [f for f in FIELDS.get(role, {}) if f not in rec.get("fields", {})]}
+                    "missing": [f for f in FIELDS.get(role, {}) if f not in rec.get("fields", {})],
+                    "pinout": bool(rec.get("pinout"))}
     return out

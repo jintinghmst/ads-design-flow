@@ -15,15 +15,18 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
 
 from ...core import circuit as ck
-from ...core import arrangement, orient
+from ...core import arrangement, orient, pinout
 from ..api import Component, Pin, Placement, Pour, Stackup, Trace, ViaPlacement, config
 from .components import COMPONENTS, UNITS
 from .worker import tree_hash
+
+AUTO_NET = re.compile(r"^N__\d+$")      # the name ADS gives a net no wire label has named
 
 MARK = "@@ADSFLOW@@"
 BOARD = "board.json"            # the stackup and outline the board was started with
@@ -113,10 +116,21 @@ class AdsBackend:
 
     # ── the design (through ADS) ──
     def components(self) -> dict[str, Component]:
+        raw = call_worker(self._req("read_schematic"))["components"]
+        # ADS gives every pin figure a net: a pin nothing is wired to reads back on an
+        # auto-named net (N__7) of its own. That pin is unconnected and is reported with
+        # no net -- else a symbol drawn with all its datasheet pins would carry the
+        # sheet's open pins into the netlist as nets, and the next redraw would label
+        # them. An auto-named net on two pins is a wire nobody named, and stays.
+        count: dict[str, int] = {}
+        for c in raw:
+            for net in c["pins"].values():
+                count[net] = count.get(net, 0) + 1
         out = {}
-        for c in call_worker(self._req("read_schematic"))["components"]:
-            out[c["ref"]] = Component(c["ref"], c["value"], c["fields"],
-                                      [Pin(n, "", net) for n, net in c["pins"].items()], c["model"])
+        for c in raw:
+            pins = [Pin(n, "", "" if AUTO_NET.match(net) and count.get(net, 0) <= 1 else net)
+                    for n, net in c["pins"].items()]
+            out[c["ref"]] = Component(c["ref"], c["value"], c["fields"], pins, c["model"])
         return out
 
     def nets(self) -> dict[str, list[tuple[str, str]]]:
@@ -128,7 +142,7 @@ class AdsBackend:
         return nets
 
     def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]],
-                        arrange: dict | None = None) -> dict:
+                        arrange: dict | None = None, pinouts: dict | None = None) -> dict:
         """``arrange``: the drawing's declarations -- sections, order, row2, spine, groups
         (``declare.Declarations.as_request()``). With them the parts the caller did not
         place by hand are arranged as the simulation sheet is: rails through the power
@@ -144,18 +158,33 @@ class AdsBackend:
             placed = placed_of(components, pins, arrange.get("kinds"))
             layout = arrangement.plan(placed, arrange.get("spine") or {}, arrange.get("sections") or {})
             intent = orient.plan(placed, layout)
+        # the pins whose rows carry parts, per IC: the symbol leaves room under those
+        roomy: dict[str, set] = {}
+        for lay in layout.values():
+            for ic, hang in (lay.get("periphery") or {}).items():
+                roomy.setdefault(ic, set()).update(str(k) for k in hang)
         reqs = []
         for c in components:
             if ":" not in c.model:
                 raise ValueError(f"{c.ref}: give its ADS symbol as model 'library:cell'")
             lib, cell = c.model.split(":", 1)
             value_param = {"R": "R", "L": "L", "C": "C"}.get(cell) if lib == "ads_rflib" else None
-            reqs.append({"ref": c.ref, "value": c.value, "model": c.model, "fields": c.fields,
-                         "pins": pins[c.ref], "value_param": value_param,
-                         "pin_names": {p.number: p.name for p in c.pins if p.name},
-                         "x": c.x, "y": c.y, "angle": c.angle,
-                         "orient": (o.as_json() if (o := (intent.get(c.ref) if arrange
-                                                           else orient.orient(pins[c.ref]))) else None)})
+            req_c = {"ref": c.ref, "value": c.value, "model": c.model, "fields": c.fields,
+                     "pins": pins[c.ref], "value_param": value_param,
+                     "pin_names": {p.number: p.name for p in c.pins if p.name},
+                     "x": c.x, "y": c.y, "angle": c.angle,
+                     "orient": (o.as_json() if (o := (intent.get(c.ref) if arrange
+                                                       else orient.orient(pins[c.ref]))) else None)}
+            po = (pinouts or {}).get(c.ref)
+            if po is not None:
+                bad = pinout.check(po, list(pins[c.ref]))
+                if bad:
+                    raise ValueError(f"{c.ref}: the declared pinout of {po.mpn} does not fit: "
+                                     + "; ".join(bad))
+                req_c["symbol"] = pinout.symbol_plan(po, title=c.fields.get("MPN") or cell,
+                                                     roomy=roomy.get(c.ref, ()))
+                req_c["pin_names"] = {q.number: q.name for q in po.pins}
+            reqs.append(req_c)
         req = self._req("build_schematic", components=reqs, probe=self._probe())
         if arrange:
             req["arrange"] = {"sections": arrange.get("sections") or {},
