@@ -127,12 +127,23 @@ class AdsBackend:
                     nets.setdefault(p.net, []).append((c.ref, p.number))
         return nets
 
-    def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]]) -> dict:
+    def build_schematic(self, components: list[Component], wires: list[tuple[str, str, str]],
+                        arrange: dict | None = None) -> dict:
+        """``arrange``: the drawing's declarations -- sections, order, row2, spine, groups
+        (``declare.Declarations.as_request()``). With them the parts the caller did not
+        place by hand are arranged as the simulation sheet is: rails through the power
+        sections, banks under their nodes, each IC's parts at its pins, clusters for the
+        rest, a frame per section."""
         pins: dict[str, dict[str, str]] = {c.ref: {p.number: p.net for p in c.pins if p.net} for c in components}
         for ref, pin, net in wires:
             if ref not in pins:
                 raise ValueError(f"wire to unknown component {ref}")
             pins[ref][pin] = net
+        layout, intent = {}, {}
+        if arrange:
+            placed = placed_of(components, pins, arrange.get("kinds"))
+            layout = arrangement.plan(placed, arrange.get("spine") or {}, arrange.get("sections") or {})
+            intent = orient.plan(placed, layout)
         reqs = []
         for c in components:
             if ":" not in c.model:
@@ -143,13 +154,26 @@ class AdsBackend:
                          "pins": pins[c.ref], "value_param": value_param,
                          "pin_names": {p.number: p.name for p in c.pins if p.name},
                          "x": c.x, "y": c.y, "angle": c.angle,
-                         "orient": (o.as_json() if (o := orient.orient(pins[c.ref])) else None)})
-        res = call_worker(self._req("build_schematic", components=reqs, probe=self._probe()))
+                         "orient": (o.as_json() if (o := (intent.get(c.ref) if arrange
+                                                           else orient.orient(pins[c.ref]))) else None)})
+        req = self._req("build_schematic", components=reqs, probe=self._probe())
+        if arrange:
+            req["arrange"] = {"sections": arrange.get("sections") or {},
+                              "order": arrange.get("order") or [], "row2": arrange.get("row2") or [],
+                              "groups": arrange.get("groups") or {}, "layout": layout,
+                              "kinds": arrange.get("kinds") or {}}
+        res = call_worker(req)
         drawn = {k: v for k, v in res.items() if k in ("wired_nets", "labelled_nets",
                                                        "ground_nets", "wires", "crowded_pins",
-                                                       "unroutable_nets", "trunks", "loose_stubs")}
+                                                       "unroutable_nets", "trunks", "loose_stubs",
+                                                       "frames")}
         return {"components": len(components), "generated_symbols": res.get("generated_symbols") or [],
                 "nets": len({n for p in pins.values() for n in p.values()})} | drawn
+
+    def read_schematic_sheet(self) -> dict:
+        """Geometry of the schematic itself (the project's cell), as read_sheet reads a
+        bench: parts, pins, frames, text, wires."""
+        return call_worker(self._req("read_sheet"))
 
     def pin_positions(self) -> dict:
         """{ref: {pin: [x, y]}} for every placed component, so a caller can place a part
@@ -332,6 +356,19 @@ class AdsBackend:
             if k not in ("time", "tranorder"):
                 out[k.lower()] = v
         return out
+
+
+def placed_of(components: list[Component], pins: dict | None = None,
+              kinds: dict | None = None) -> list[dict]:
+    """Components as the arrangement reads them: name, model, kind and pins. ``kinds``
+    says what a part is where its pins do not (a connector, which the planner must not
+    hang under a rail as if it were a capacitor)."""
+    out = []
+    for c in components:
+        p = (pins or {}).get(c.ref) or {q.number: q.net for q in c.pins if q.net}
+        kind = (kinds or {}).get(c.ref) or ("Switch" if c.model.endswith(":SDD2P") else "")
+        out.append({"name": c.ref, "model": c.model, "pins": dict(p), "kind": kind})
+    return out
 
 
 def subcells(circuit: ck.Circuit, placed: list[dict], subs: list, hidden: dict,

@@ -114,6 +114,15 @@ def plan(placed: list[dict], layout: dict | None = None) -> dict[str, Orientatio
                     if m["name"] in two_pin:
                         out[m["name"]] = Orientation(VERTICAL, m["bottom_pin"],
                                                      "on a path to ground: upright, ground end down")
+        # a part hanging from an IC pin stands on the pin's row with its far end down,
+        # whatever that far end is wired to: the first arranged deliverable sheet drew
+        # six of them that way and the per-part rule called them wrong
+        for hang in (lay.get("periphery") or {}).values():
+            for row in hang.values():
+                for m in row:
+                    if m["name"] in two_pin:
+                        out[m["name"]] = Orientation(VERTICAL, m["far_pin"],
+                                                     "hanging from an IC pin: upright, far end down")
     return out
 
 

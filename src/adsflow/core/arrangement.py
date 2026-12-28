@@ -10,19 +10,27 @@ whitespace falls between those clusters, not evenly between every part. Rotation
 did not reach this, and measured, could not: turning half of a uniform lattice leaves a
 lattice (see PLAN.md 1.2).
 
-What is declared and what is derived. The builder declares the SPINE of each power
-section -- which parts carry the current, in order -- because it wrote those parts and
-knows. Everything else here is derived from the netlist: which nodes the spine passes
-through, which parts hang from each node and in what order down to ground, which parts
-sit in parallel with a spine part, and which are left over for the clusters.
+On the deliverable schematic the rail passes THROUGH an IC -- in at its VIN pin, out at
+its SW pin -- and the IC's other pins each carry a little circuit of their own: the
+compensation at COMP, the divider at FB, the bootstrap at BST. Those hang from the pin
+they serve, in a row running away from the IC at the pin's height. That is the second
+thing every reference does, and the first thing a reader looks for.
+
+What is declared and what is derived. The builder (or ``declare.derive``) declares the
+SPINE of each power section: the parts that carry the current, in order, an IC among
+them with the two pins the rail enters and leaves by, or a bare net for a section that is
+only a bank under a rail. Everything else here is derived from the netlist: which nodes
+the spine passes through, which parts hang from each node and in what order down to
+ground, which parts sit in parallel with a spine part, and which hang from which IC pin.
 
 What can fail. :func:`faults` takes the pin coordinates read back off the drawn sheet and
 compares them with the plan: spine parts collinear and in order, every shunt stacked
-upright under its node with the ground end down, parallel parts below the rail. It is
-checked against the drawing rather than against the positions the planner asked for,
-because a check that grades the generator's intent cannot fail, and this project has
-written one of those already. :func:`spacing` is the other half: a uniform lattice has
-every nearest-neighbour distance equal, and this names any section still drawn that way.
+upright under its node with the ground end down, parallel parts below the rail, every
+pin's parts on that pin's row and within reach of it. It is checked against the drawing
+rather than against the positions the planner asked for, because a check that grades the
+generator's intent cannot fail, and this project has written one of those already.
+:func:`spacing` is the other half: it names any section whose whitespace falls evenly
+between parts instead of between groups.
 """
 from __future__ import annotations
 
@@ -35,6 +43,13 @@ from .orient import is_ground
 # it. On the old grid both were 3.6 and the ratio was 1.0.
 GROUP_SEPARATION = 1.5
 
+# A net on at most this many pins is one a part can hang from an IC pin by; wider nets are
+# rails, labelled at every pin, and nothing is drawn beside them.
+LOCAL_FANOUT = 5
+
+# A part hanging from an IC pin sits this far along the pin's row at most.
+PERIPHERY_REACH = 14.0
+
 
 def path_pins(part: dict) -> dict[str, str]:
     """The pins a part carries current between: both of a two-terminal part, pins 1 and
@@ -42,6 +57,8 @@ def path_pins(part: dict) -> dict[str, str]:
     pins = part.get("pins") or {}
     if part.get("kind") == "Switch":
         return {k: v for k, v in pins.items() if k in ("1", "2")}
+    if part.get("kind") == "Connector":
+        return {}                     # a header carries no current between its pins
     return dict(pins) if len(pins) == 2 else {}
 
 
@@ -51,43 +68,82 @@ def _other(pins: dict[str, str], pin: str) -> tuple[str, str]:
     return k, v
 
 
-def plan(placed: list[dict], spine: dict[str, list[str]], sections: dict[str, str]) -> dict:
-    """Per section with a declared spine: nodes, spine parts with their left and right pins,
-    the shunt chains under each node, the parallel parts, and whatever is left.
+def fanout(placed: list[dict]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for e in placed:
+        for net in (e.get("pins") or {}).values():
+            out[net] = out.get(net, 0) + 1
+    return out
+
+
+def _entry(e, by_name: dict) -> tuple:
+    """A spine entry as (name, {pin: net}) for a part, or (None, net) for a bare node.
+
+    A string names a two-terminal part. A dict with ``name``, ``left_pin`` and
+    ``right_pin`` names an IC and the two pins the rail passes through. A dict with
+    ``net`` is a node with no part: a section that is only a bank under a rail.
+    """
+    if isinstance(e, str):
+        return e, path_pins(by_name[e])
+    if "net" in e:
+        return None, e["net"]
+    pins = by_name[e["name"]].get("pins") or {}
+    return e["name"], {str(e["left_pin"]): pins[str(e["left_pin"])],
+                       str(e["right_pin"]): pins[str(e["right_pin"])]}
+
+
+def plan(placed: list[dict], spine: dict[str, list], sections: dict[str, str]) -> dict:
+    """Per section with a declared spine: nodes, spine parts with their left and right
+    pins, the shunt chains under each node, the parallel parts, what hangs from each IC
+    pin, and whatever is left.
 
     A chain is followed from a spine node through two-terminal parts along nets nobody else
     in the section uses, until it reaches ground; a path that forks, or that ends on a
     live node, is not a shunt and is left to the clusters. A part with both ends on spine
-    nodes is in parallel with the spine part between them.
+    nodes is in parallel with the spine part between them. A part on a local net that an
+    IC's pin is on hangs from that pin, and one more part may follow it along a private
+    net.
     """
     by_name = {e["name"]: e for e in placed}
+    fan = fanout(placed)
     out: dict = {}
-    for section, names in spine.items():
+    # every section is planned, with a spine where one is declared: a section with no
+    # rail -- the controller, a regulator -- still has ICs whose pins carry parts, and
+    # the first version planned only the declared sections, which left the controller's
+    # periphery to the clusters, exactly the field of parts this exists to end
+    for section in sorted(set(sections.values())):
+        entries = spine.get(section) or []
         members = [n for n, s in sections.items() if s == section and n in by_name]
-        if not names or any(n not in by_name for n in names):
+        named = [e if isinstance(e, str) else e.get("name") for e in entries]
+        if any(n is not None and n not in by_name for n in named):
             continue
-        # the nets the spine passes through, from the end it does not share with its
-        # successor to the end its last part does not share with its predecessor
-        nets = [set(path_pins(by_name[n]).values()) for n in names]
-        if len(names) == 1:
-            left = sorted(nets[0])[0]
-            nodes = [left] + sorted(nets[0] - {left})
+        parsed = [_entry(e, by_name) for e in entries]
+        spine_parts: list = []
+        if not parsed:
+            nodes = []
+        elif all(name is None for name, _ in parsed):
+            nodes = [net for _, net in parsed]
         else:
-            nodes = [next(iter(nets[0] - nets[1]))]
-            for i in range(len(names) - 1):
-                nodes.append(next(iter(nets[i] & nets[i + 1])))
-            nodes.append(next(iter(nets[-1] - {nodes[-1]})))
-        spine_parts = []
-        for i, n in enumerate(names):
-            pp = path_pins(by_name[n])
-            left_pin = next(k for k, v in pp.items() if v == nodes[i])
-            right_pin = next(k for k, v in pp.items() if v == nodes[i + 1])
-            spine_parts.append({"name": n, "left_pin": left_pin, "right_pin": right_pin,
-                                "kind": by_name[n].get("kind", "")})
-
-        taken = set(names)
-        # which section-local nets each part is on: a chain may only run along a net that
-        # exactly two parts share
+            parts = [(name, pp) for name, pp in parsed if name is not None]
+            nets = [set(pp.values()) for _, pp in parts]
+            if len(parts) == 1:
+                left = sorted(nets[0])[0]
+                nodes = [left] + sorted(nets[0] - {left})
+            else:
+                nodes = [next(iter(nets[0] - nets[1]))]
+                for i in range(len(parts) - 1):
+                    nodes.append(next(iter(nets[i] & nets[i + 1])))
+                nodes.append(next(iter(nets[-1] - {nodes[-1]})))
+            for i, (name, pp) in enumerate(parts):
+                e = by_name[name]
+                kind = e.get("kind", "")
+                if len(e.get("pins") or {}) > 2 and kind != "Switch":
+                    kind = "IC"
+                spine_parts.append({"name": name,
+                                    "left_pin": next(k for k, v in pp.items() if v == nodes[i]),
+                                    "right_pin": next(k for k, v in pp.items() if v == nodes[i + 1]),
+                                    "kind": kind})
+        taken = {s["name"] for s in spine_parts}
         on_net: dict[str, list[str]] = {}
         for n in members:
             for net in path_pins(by_name[n]).values():
@@ -133,9 +189,46 @@ def plan(placed: list[dict], spine: dict[str, list[str]], sections: dict[str, st
                 if ok:
                     shunts[node].append(chain)
                     taken.update(c["name"] for c in chain)
+
+        # what hangs from each IC pin: the parts on the pin's local net, then one more
+        # along a private net, so an RC at COMP is drawn as the RC at COMP
+        periphery: dict = {}
+        for ic in members:
+            e = by_name[ic]
+            pins = e.get("pins") or {}
+            if len(pins) <= 2 or e.get("kind") == "Switch":
+                continue
+            hang: dict = {}
+            for pin, net in pins.items():
+                if is_ground(net) or net in node_set or fan.get(net, 0) > LOCAL_FANOUT:
+                    continue
+                row = []
+                for m in sorted(on_net.get(net, [])):
+                    if m in taken or m == ic:
+                        continue
+                    pp = path_pins(by_name[m])
+                    if len(pp) != 2:
+                        continue
+                    near = next(k for k, v in pp.items() if v == net)
+                    far_pin, far = _other(pp, near)
+                    row.append({"name": m, "near_pin": near, "far_pin": far_pin})
+                    taken.add(m)
+                    if not is_ground(far) and fan.get(far, 0) == 2:
+                        nxt = [q for q in on_net.get(far, []) if q != m and q not in taken
+                               and len(path_pins(by_name[q])) == 2]
+                        if len(nxt) == 1:
+                            q = nxt[0]
+                            qp = path_pins(by_name[q])
+                            qn = next(k for k, v in qp.items() if v == far)
+                            row.append({"name": q, "near_pin": qn, "far_pin": _other(qp, qn)[0]})
+                            taken.add(q)
+                if row:
+                    hang[pin] = row
+            if hang:
+                periphery[ic] = hang
         rest = [n for n in members if n not in taken]
         out[section] = {"nodes": nodes, "spine": spine_parts, "shunts": shunts,
-                        "parallel": parallel, "rest": rest}
+                        "parallel": parallel, "periphery": periphery, "rest": rest}
     return out
 
 
@@ -197,24 +290,25 @@ def faults(pins: dict[str, dict[str, list]], layout: dict, tol: float = 0.01) ->
             left, right = at(s["name"], s["left_pin"]), at(s["name"], s["right_pin"])
             if left is None or right is None:
                 continue
+            boxy = s.get("kind") in ("Switch", "IC")
             # A switch is a two-port box whose path pins share one edge (measured on ADS
-            # 2026: SDD2P's pins 1 and 2 sit 0.25 apart at x = 0), so it cannot lie left to
-            # right; it is on the rail if its left pin is, which the test below covers.
-            if s.get("kind") != "Switch" and (abs(left[1] - right[1]) > tol or right[0] <= left[0]):
+            # 2026: SDD2P's pins 1 and 2 sit 0.25 apart at x = 0), and an IC's VIN and SW
+            # pins are wherever its symbol puts them; neither lies left to right, and
+            # neither sits on the rail line. They are in the rail if they are in order.
+            if not boxy and (abs(left[1] - right[1]) > tol or right[0] <= left[0]):
                 bad.append({"ref": s["name"], "fault": "spine part not lying left to right",
                             "section": section})
-            if rail_y is None:
-                rail_y = left[1]
-            elif abs(left[1] - rail_y) > tol:
-                bad.append({"ref": s["name"], "fault": "spine part off the rail line",
-                            "section": section})
+            if not boxy:
+                if rail_y is None:
+                    rail_y = left[1]
+                elif abs(left[1] - rail_y) > tol:
+                    bad.append({"ref": s["name"], "fault": "spine part off the rail line",
+                                "section": section})
             if i + 1 < len(sp):
                 nxt = at(sp[i + 1]["name"], sp[i + 1]["left_pin"])
                 if nxt is not None and nxt[0] <= right[0]:
                     bad.append({"ref": sp[i + 1]["name"], "fault": "spine out of order",
                                 "section": section})
-        if rail_y is None:
-            continue
         for node, chains in lay["shunts"].items():
             for chain in chains:
                 prev_bottom, column_x = None, None
@@ -225,7 +319,7 @@ def faults(pins: dict[str, dict[str, list]], layout: dict, tol: float = 0.01) ->
                     if bottom[1] >= top[1] or abs(top[0] - bottom[0]) > tol:
                         bad.append({"ref": c["name"], "fault": "shunt not upright, ground down",
                                     "section": section, "node": node})
-                    if j == 0 and abs(top[1] - rail_y) > tol:
+                    if j == 0 and rail_y is not None and abs(top[1] - rail_y) > tol:
                         bad.append({"ref": c["name"], "fault": "shunt top not on the rail line",
                                     "section": section, "node": node})
                     if column_x is None:
@@ -237,9 +331,26 @@ def faults(pins: dict[str, dict[str, list]], layout: dict, tol: float = 0.01) ->
                         bad.append({"ref": c["name"], "fault": "chain member not below the one above",
                                     "section": section, "node": node})
                     prev_bottom = bottom[1]
-        for p in lay["parallel"]:
-            pts = [tuple(v) for v in (pins.get(p["name"]) or {}).values()]
-            if pts and max(y for _, y in pts) >= rail_y:
-                bad.append({"ref": p["name"], "fault": "parallel part not below the rail",
-                            "section": section})
+        if rail_y is not None:
+            for p in lay["parallel"]:
+                pts = [tuple(v) for v in (pins.get(p["name"]) or {}).values()]
+                if pts and max(y for _, y in pts) >= rail_y:
+                    bad.append({"ref": p["name"], "fault": "parallel part not below the rail",
+                                "section": section})
+        # a part hanging from a pin sits on that pin's row, within reach of it
+        for ic, hang in (lay.get("periphery") or {}).items():
+            for pin, row in hang.items():
+                p = at(ic, pin)
+                if p is None:
+                    continue
+                for m in row:
+                    near = at(m["name"], m["near_pin"])
+                    if near is None:
+                        continue
+                    if abs(near[1] - p[1]) > tol:
+                        bad.append({"ref": m["name"], "fault": "not on its pin's row",
+                                    "section": section, "ic": ic, "pin": pin})
+                    if abs(near[0] - p[0]) > PERIPHERY_REACH:
+                        bad.append({"ref": m["name"], "fault": "too far from the pin it serves",
+                                    "section": section, "ic": ic, "pin": pin})
     return bad

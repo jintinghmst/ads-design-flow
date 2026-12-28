@@ -335,3 +335,43 @@ def test_a_fresh_project_draws_a_sheet_with_no_cells(tmp_path):
     sh = ss.build(ss.SheetDesign(), 2e-6)
     res = b.draw(sh.circuit, bench="simsheet", sections=sh.section, section_order=ss.SECTION_ORDER)
     assert res["drawn"]["wired_nets"] > 0 and not res.get("subcells")
+
+
+@pytest.mark.ads
+def test_a_schematic_is_arranged_from_derived_declarations(tmp_path):
+    """The deliverable path through the engine: a stage with an inductor on its SW pin, a
+    bank, a controller with an RC at one pin, declared by declare.derive and drawn by
+    build_schematic(arrange=...). The netlist read back is the one given, every check
+    reads clean off the drawing, and the frames are there."""
+    from adsflow.backend.api import Component, Pin
+    from adsflow.core import declare, designnet, sheetreview
+    from adsflow.backend.ads.session import placed_of
+    b = open_backend(_project(tmp_path))
+    pins = lambda d: [Pin(k, "", v) for k, v in d.items()]
+    comps = [Component("U2", "DRMOS", {"MPN": "DRMOS"}, pins({"1": "VIN", "2": "SW", "3": "GND", "4": "BOOT", "5": "PWM"}), "vrm_lib:DRMOS"),
+             Component("L1", "160 nH", {}, pins({"1": "SW", "2": "VOUT"}), "ads_rflib:L"),
+             Component("CB", "100 nF", {}, pins({"1": "BOOT", "2": "SW"}), "ads_rflib:C"),
+             Component("U1", "CTRL", {"MPN": "CTRL"}, pins({"1": "V3P3", "2": "PWM", "3": "COMP", "4": "FB", "5": "GND"}), "vrm_lib:CTRL"),
+             Component("RC", "10 kOhm", {}, pins({"1": "COMP", "2": "CMID"}), "ads_rflib:R"),
+             Component("CC", "1 nF", {}, pins({"1": "CMID", "2": "GND"}), "ads_rflib:C"),
+             Component("RT", "10 kOhm", {}, pins({"1": "VOUT", "2": "FB"}), "ads_rflib:R"),
+             Component("RB", "10 kOhm", {}, pins({"1": "FB", "2": "GND"}), "ads_rflib:R")]
+    for i in range(9):
+        comps.append(Component(f"CI{i}", "22 uF", {}, pins({"1": "VIN", "2": "GND"}), "ads_rflib:C"))
+        comps.append(Component(f"CO{i}", "22 uF", {}, pins({"1": "VOUT", "2": "GND"}), "ads_rflib:C"))
+    comps.append(Component("J1", "", {}, pins({"1": "VIN", "2": "GND"}), "vrm_lib:HDR2"))
+    b.build_schematic(comps, [])                               # first as the agent would: a grid
+    before = designnet.load(b)
+    decl = declare.derive(before, {"refs": {"ic": "U2", "ic_vin": "1", "ic_sw": "2", "inductor": "L1",
+                                             "cin": [f"CI{i}" for i in range(9)], "cout": [f"CO{i}" for i in range(9)]}})
+    assert decl.spine["Phase 1"][0] == {"name": "U2", "left_pin": "1", "right_pin": "2"}
+    for c in comps:
+        c.x = c.y = c.angle = None
+    drawn = b.build_schematic(comps, [], arrange=decl.as_request())
+    assert drawn["frames"] == len(set(decl.sections.values()))
+    after = designnet.load(b)
+    assert {r: dict(c.pins) for r, c in before.components.items()} == {r: dict(c.pins) for r, c in after.components.items()}
+    geom = b.read_schematic_sheet()
+    rep = sheetreview.assess(geom, placed_of(comps, kinds=decl.kinds), decl.sections, decl.groups, decl.spine)
+    assert rep["verdict"] == "readable", rep["verdict"]
+    assert rep["parts_off_their_rail"] == []

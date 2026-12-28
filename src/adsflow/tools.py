@@ -248,6 +248,56 @@ def review_sheet(project_dir: str, iteration: int | None = None) -> dict:
                       for c, r in (rep.get("subsheets") or {}).items()}}
 
 
+def arrange_schematic(project_dir: str, iteration: int | None = None) -> dict:
+    """Redraw the schematic the way a reader expects a converter drawn: the power path
+    as a rail through each power stage into its inductor, the input and output banks
+    under their rails, each IC's parts hanging from the pins they serve, the rest in
+    clusters, a frame per section. The sections, the power path and the banks are
+    derived from the netlist and from the suite's own inputs (which name the power
+    stage's VIN and SW pins, the inductor and every bank capacitor); ``notes`` says what
+    was taken from the records and what was guessed. The netlist is not changed, and that
+    is checked: ``netlist_identical`` compares every pin's net before and after. Then the
+    drawing is read back out of ADS, checked and rendered: ``picture`` and ``review``
+    land in iteration<N>/sim/figures. A redraw changes the schematic's fingerprint, so a
+    schematic review already accepted is reopened. Allowed from stage 2; needs ADS."""
+    from .core import declare, designnet, sheetreview, sheetview
+    from .core.suites import buck
+    design.require_stage(project_dir, 2)
+    backend = open_backend(project_dir)
+    if not hasattr(backend, "read_schematic_sheet"):
+        from .core.circuit import SimulationUnavailable
+        raise SimulationUnavailable("arranging a schematic needs a backend that draws one: Keysight ADS")
+    before = designnet.load(backend)
+    ctx = buck.context(project_dir, iteration)
+    decl = declare.derive(before, ctx.d)
+    comps = list(backend.components().values())
+    for c in comps:
+        c.x = c.y = c.angle = None
+    drawn = backend.build_schematic(comps, [], arrange=decl.as_request())
+    after = designnet.load(backend)
+    identical = ({r: dict(c.pins) for r, c in before.components.items()}
+                 == {r: dict(c.pins) for r, c in after.components.items()})
+    from .backend.ads.session import placed_of
+    placed = placed_of(comps, kinds=decl.kinds)
+    geom = backend.read_schematic_sheet()
+    rep = sheetreview.assess(geom, placed, decl.sections, decl.groups, decl.spine)
+    out = ctx.F.figures
+    rep["picture"] = str(sheetview.render(geom, out / "schematic.png", f"schematic: {rep['verdict']}"))
+    rep["review"] = str(out / "schematic_review.json")
+    rep["netlist_identical"] = identical
+    rep["declared"] = decl.notes
+    rep["sections"] = sorted(set(decl.sections.values()))
+    Path(rep["review"]).write_text(json.dumps(rep, indent=1, default=str), encoding="utf-8")
+    lists = ("parts_outside_any_frame", "frames_that_overlap", "labels_on_top_of_each_other",
+             "parts_drawn_the_wrong_way", "parts_off_their_rail", "sections_still_a_lattice")
+    return {k: rep.get(k) for k in ("verdict", "readable", "netlist_identical", "picture", "review",
+                                    "parts", "wire_segments", "sections", "declared")} | {
+        "problems": {k: rep[k] for k in lists if rep.get(k)},
+        "drawn": {k: v for k, v in drawn.items() if k in ("frames", "wired_nets", "labelled_nets",
+                                                          "unroutable_nets", "crowded_pins")},
+        "next": design.status(project_dir)["next"]}
+
+
 # ── layout (stage 4) ──
 
 def start_layout(project_dir: str) -> dict:
@@ -327,4 +377,4 @@ def read_board(project_dir: str) -> dict:
 TOOLS = [create_project, write_spec, write_part_selection, write_schematic_review, approve_record,
          design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
          start_layout, start_board, place_parts, route_board, read_board, pin_positions,
-         export_bom, review_sheet]
+         export_bom, review_sheet, arrange_schematic]

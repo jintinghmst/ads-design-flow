@@ -282,6 +282,38 @@ the grid before any of this and 114 of 118 parts already satisfied it, so it can
 parts bin from a schematic; it is a guard, not a goal. The IC pin rule has nothing to
 apply to while the controller is discrete logic.
 
+**1.8 The deliverable schematic. DONE for arrangement; the symbols are the next lever.**
+Everything above was done to the simulation sheet, which is a model of parasitics and can
+never look like a real schematic because it is not one. The deliverable schematic -- 101
+real parts: the MP2888A, two TDA21472 power stages, three inductors, 60 capacitors, 30
+resistors, headers, the bias rails -- had never been through the engine: an agent had
+placed it by hand. `core/declare.py` derives its declarations, taking what the records
+already say first (the suite's inputs name the power stage's VIN and SW pins, the inductor
+and every bank capacitor by reference) and the netlist for the rest (an IC with an
+inductor on a pin is a stage; a net on eight pins or more is a rail; a part on a local
+net that touches an IC pin belongs to that IC), and says in `notes` which was which. The
+planner learnt three things for it: the rail passes THROUGH an IC, in at one pin and out
+at another; a section can be a bare rail with a bank under it, wrapped at eight to a row;
+and a part on an IC's pin hangs from that pin, upright, in a row running away from the
+IC at the pin's height, with its far end down -- the compensation at COMP, the divider at
+FB, the bootstrap at BOOT. `arrange_schematic` is the tool: it redraws, checks that every
+pin's net is unchanged, reads the drawing back and renders it.
+
+Measured on the project's own `vrm` cell, ADS 2026: readable, every check empty, the
+netlist identical pin for pin; 303 wire segments, 7 nets named rather than wired. The
+sheet reads as its topology now: input bank, two identical stages with their parts at
+their pins and the inductor on the rail, output bank and connector, the controller with
+its parts at its pins on both sides, the bias regulator with its own bank.
+
+**What the picture says next.** The ICs. A generated symbol is a rectangle with its pins
+alternating sides in number order, so a 15-pin power stage is sixteen units tall and five
+wide, its periphery all hangs on one side, and the rail enters it somewhere in the middle
+of its left edge. Every reference draws an IC proportioned like a part, with its pins
+grouped by function -- power on one side, control on the other -- and that is what
+decides which side a part hangs on and where the rail goes in and out. The pinout is in
+the datasheet; the part record can carry it. That is the next item, and the renderer that
+still draws every symbol as a box is the one after.
+
 **Ceiling, stated plainly.** Symbol shapes belong to the ADS library and routing to its
 router. The achievable outcome is a competently arranged ADS schematic, not something that
 looks hand-drawn.

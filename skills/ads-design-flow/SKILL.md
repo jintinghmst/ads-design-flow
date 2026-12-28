@@ -109,6 +109,9 @@ library=..., cell=...)`.
 5. `build_schematic` with the parts of the record: each component with its ADS symbol
    (`model`, library:cell), pins, and the fields `MPN`, `Manufacturer`, `LCSC`. Fix every entry
    in `without_mpn`. A substitution updates the part selection with a `change`.
+6. `arrange_schematic`: redraws the sheet the way a reader expects a converter drawn (the
+   power path as a rail through each stage, banks under their rails, each IC's parts at its
+   pins), checks the netlist is unchanged, and renders it. Look at the picture.
 
 ## Stage 3: schematic simulation and review
 
