@@ -118,16 +118,17 @@ class AdsBackend:
         return bool(t) and Path(t["workspace"]).is_dir()
 
     def template_run(self, vars: dict, out_dir: str | Path, tag: str = "run",
-                     read_only: bool = False) -> dict:
+                     read_only: bool = False, write_only: bool = False) -> dict:
         """Fill the template's VAR blocks ({block: {variable: value text}}) and simulate it
-        as it is; see worker.template_run. ``read_only`` only reads the blocks."""
+        as it is; see worker.template_run. ``read_only`` only reads the blocks;
+        ``write_only`` sets them and simulates nothing."""
         t = self.template()
         if not t or not Path(t["workspace"]).is_dir():
             raise ValueError('no template workspace: name it in adsflow.json as "template": '
                              '{"workspace": "...", "library": "...", "cell": "..."}')
         try:
             return call_worker({"op": "template_run", **t, "vars": vars, "out_dir": str(out_dir),
-                                "tag": tag, "read_only": read_only})
+                                "tag": tag, "read_only": read_only, "write_only": write_only})
         except RuntimeError as e:
             if "Unable to lock" in str(e):
                 raise RuntimeError(f"the template's sheet {t['library']}:{t['cell']} is locked: it is open "

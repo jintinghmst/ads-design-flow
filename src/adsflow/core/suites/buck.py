@@ -1630,6 +1630,8 @@ def run(project: str | Path, iteration: int | None = None, settings: Settings = 
         R = bt.runs(ctx)
         data["suite"]["simulated_on"] = {"template": R.sheet, "structure": R.structure,
                                          "vars": str(R.vars_path), "runs": str(R.runs_dir)}
+        from .. import template as tp
+        tp.leave_filled(ctx.backend, R.filled, R.runs_dir)      # the sheet ends filled, set for the load step
     Path(js).write_text(json.dumps(data, indent=1), encoding="utf-8")
     counts = {s: sum(c.status == s for c in checks) for s in ("PASS", "FAIL", "INCOMPLETE")}
     return {"verdict": rep.verdict, "counts": counts, "checks": [c.name for c in checks],

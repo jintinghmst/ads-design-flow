@@ -2146,7 +2146,7 @@ def template_run(req: dict) -> dict:
     """Fill the VAR blocks of a template sheet and simulate it as it is.
 
     req: workspace (the template's), library, cell, vars {VAR instance name: {variable:
-    value text}}, out_dir, tag, read_only. Only the values of variables the blocks already
+    value text}}, out_dir, tag, read_only, write_only. Only the values of variables the blocks already
     have are changed -- a variable the block does not have is refused, because the
     template's rule is that nothing but values changes -- then the cell is netlisted and
     run with its own simulation controller, and every column of its transient block is
@@ -2200,6 +2200,14 @@ def template_run(req: dict) -> dict:
             blocks[inst.name] = {k: v for k, v in new}
         tr.commit()
     design.save_design()
+    if req.get("write_only"):
+        # the values are on the sheet and nothing is simulated: how a set of runs ends,
+        # leaving the sheet in the state a person expects to open it in
+        try:
+            fp = structure(design.generate_netlist())
+        except Exception:
+            fp = None
+        return {"vars": blocks, "changed": changed, "structure": fp, "written": True}
     import numpy as np
     from keysight.edatoolbox import ads
     import keysight.ads.dataset as dataset

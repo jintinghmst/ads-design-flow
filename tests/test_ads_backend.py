@@ -485,3 +485,10 @@ def test_the_template_is_filled_and_simulated_as_it_is(tmp_path):
     assert 0.9 < late.mean() < 1.1, "the template regulates at its set point"
     again = b.template_run({}, tmp_path / "runs", read_only=True)["vars"]
     assert again["VAR_TEST"]["I_high"] == "30", "the values set stay on the sheet"
+    # a write-only call leaves values on the sheet and simulates nothing: how a set of
+    # runs ends, with the sheet filled and set for the load step
+    left = b.template_run({"VAR_TEST": {"I_high": "38", "V_inj": "0"}}, tmp_path / "runs" / "filled",
+                          tag="filled", write_only=True)
+    assert left["written"] and left["changed"] == ["VAR_TEST"] and "npz" not in left
+    assert not (tmp_path / "runs" / "filled" / "filled.npz").exists()
+    assert b.template_run({}, tmp_path / "runs", read_only=True)["vars"]["VAR_TEST"]["I_high"] == "38"

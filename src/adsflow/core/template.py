@@ -545,6 +545,14 @@ def _limit(ctx, category, key, default):
     return {"value": _val(p), "source": _src(p)}
 
 
+def leave_filled(backend, filled: dict, runs_dir) -> dict:
+    """Write the design's values and the load-step test back onto the sheet without
+    running it: a set of runs ends with the sheet in the state a person expects to open
+    it in -- filled from the design, set up for the test that is run first -- rather than
+    with the last injection run's settings."""
+    return backend.template_run(var_request(filled, {}), runs_dir / "filled", tag="filled", write_only=True)
+
+
 def run_tests(backend, ctx, tests: list[str]) -> dict:
     """Fill the blocks, run each test on the template, read the numbers, draw the pictures.
 
@@ -608,6 +616,7 @@ def run_tests(backend, ctx, tests: list[str]) -> dict:
             result["figure"] = str(fig)
         write_json(F.results / f"template_{test}.json", result)
         out["tests"][test] = result
+    out["sheet_left"] = leave_filled(backend, filled, runs_dir).get("vars")
     return out
 
 
