@@ -222,12 +222,23 @@ def _window(t, t0, t1):
     return (t >= t0) & (t <= t1)
 
 
+def tmean(t, x, m) -> float:
+    """The time average of ``x`` over the samples ``m`` selects. The transient's steps
+    are not uniform -- they crowd around every switching edge -- so a mean of the samples
+    weights the edges and reads the wrong level; at light load it read the source current
+    as a fraction of itself and the efficiency as 228 %."""
+    tt, xx = t[m], x[m]
+    if len(tt) < 2 or tt[-1] <= tt[0]:
+        return float(xx.mean()) if len(xx) else float("nan")
+    return float(np.trapezoid(xx, tt) / (tt[-1] - tt[0]))
+
+
 def plateau(t, x, t0, t1) -> dict:
     m = _window(t, t0, t1)
     if not m.any():
         return {"mean": float("nan"), "min": float("nan"), "max": float("nan"), "pp": float("nan")}
     seg = x[m]
-    return {"mean": float(seg.mean()), "min": float(seg.min()), "max": float(seg.max()),
+    return {"mean": tmean(t, x, m), "min": float(seg.min()), "max": float(seg.max()),
             "pp": float(seg.max() - seg.min())}
 
 
@@ -290,7 +301,7 @@ def stage_numbers(data: dict, vars_: dict, t0: float, t1: float) -> dict:
         if cs is None:
             continue
         i = cs[m] / R_SENSE_OHM
-        ph = {"i_mean_a": float(i.mean()), "i_peak_a": float(i.max()), "i_valley_a": float(i.min()),
+        ph = {"i_mean_a": tmean(t, cs, m) / R_SENSE_OHM, "i_peak_a": float(i.max()), "i_valley_a": float(i.min()),
               "i_ripple_pp_a": float(i.max() - i.min())}
         if sw is not None:
             ph["sw_max_v"], ph["sw_min_v"] = float(sw[m].max()), float(sw[m].min())
@@ -314,7 +325,7 @@ def stage_numbers(data: dict, vars_: dict, t0: float, t1: float) -> dict:
     vin_i = data.get("V_IN.i")
     if vin_i is not None:
         vin = parse_si(vars_["VAR_DESIGN"]["Vin"])
-        out["p_in_w"] = float(vin * np.abs(vin_i[m]).mean())
+        out["p_in_w"] = float(vin * abs(tmean(t, vin_i, m)))
     return out
 
 
@@ -334,8 +345,11 @@ def efficiency(data: dict, vars_: dict, t0: float, t1: float, i_load: float) -> 
     t, v = data["time"], data["VLOAD"]
     m = _window(t, t0, t1)
     vin = parse_si(vars_["VAR_DESIGN"]["Vin"])
-    p_in = vin * float(np.abs(vin_i[m]).mean())
-    p_out = float(v[m].mean()) * i_load
+    # the mean of the signed current, not of its magnitude: at light load the ripple the
+    # input network lets through swings about a small mean, and a magnitude mean counts
+    # the swing as power
+    p_in = vin * abs(tmean(t, vin_i, m))
+    p_out = tmean(t, v, m) * i_load
     return {"p_in_w": p_in, "p_out_w": p_out, "efficiency": p_out / p_in if p_in else None,
             "note": "no gate, driver or controller loss in the template: an upper bound"}
 
@@ -471,6 +485,53 @@ def plot_loop(points: list[dict], cross: dict | None, path: str | Path) -> Path:
     return path
 
 
+def plot_views(data: dict, vars_: dict, prefix: str | Path, where: str = "") -> dict:
+    """The four views the template's own data display shows, as PNGs: the load voltage's
+    AC part and the PWM and switch-node signals in a 10 us window at the high load, and
+    the phase currents over the whole run. {title: path}."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    prefix = Path(prefix)
+    t = data["time"]
+    test = vars_["VAR_TEST"]
+    t_step, t_width = parse_si(test["T_step"]), parse_si(test["T_width"])
+    w0 = t_step + t_width - 40e-6
+    m = (t >= w0) & (t <= w0 + 10e-6)
+    out = {}
+
+    def save(name, title, draw, ylabel, xlabel="time (us)"):
+        fig, ax = plt.subplots(figsize=(9, 3.6))
+        draw(ax)
+        ax.set_title(f"{title}{', ' + where if where else ''}")
+        ax.set_ylabel(ylabel)
+        ax.set_xlabel(xlabel)
+        ax.grid(True, lw=0.3)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="upper right", fontsize=8)
+        fig.tight_layout()
+        path = prefix.parent / f"{prefix.name}_{name}.png"
+        fig.savefig(path, dpi=130)
+        plt.close(fig)
+        return str(path)
+
+    v = data["VLOAD"]
+    out["Output voltage ripple (AC part)"] = save(
+        "ripple", "Load voltage, AC part, 10 us at the high load",
+        lambda ax: ax.plot(t[m] * 1e6, (v[m] - v[m].mean()) * 1e3, lw=0.8), "mV")
+    out["Inductor current"] = save(
+        "phase_currents", "Phase currents (current-sense outputs, 1 mV = 1 A)",
+        lambda ax: [ax.plot(t * 1e6, data[f"CS{k}"] / R_SENSE_OHM, lw=0.5, label=f"phase {k}") for k in (1, 2) if f"CS{k}" in data],
+        "A")
+    out["PWM signals"] = save(
+        "pwm", "PWM signals, 10 us at the high load",
+        lambda ax: [ax.plot(t[m] * 1e6, data[f"PWM{k}"][m], lw=0.8, label=f"PWM{k}") for k in (1, 2) if f"PWM{k}" in data], "V")
+    out["Switch-node voltage"] = save(
+        "switch_nodes", "Switch nodes, 10 us at the high load",
+        lambda ax: [ax.plot(t[m] * 1e6, data[f"SW{k}"][m], lw=0.6, label=f"SW{k}") for k in (1, 2) if f"SW{k}" in data], "V")
+    return out
+
+
 def write_json(path: str | Path, obj) -> Path:
     path = Path(path)
     path.write_text(json.dumps(obj, indent=1, default=float), encoding="utf-8")
@@ -551,17 +612,19 @@ def run_tests(backend, ctx, tests: list[str]) -> dict:
 
 
 def loop_gain_test(backend, ctx, filled: dict, scen: dict, runs_dir: Path,
-                   lo: float = 5e3, hi: float = 300e3, max_runs: int = 8) -> dict:
+                   lo: float = 5e3, hi: float = 300e3, max_runs: int = 8, run=None) -> dict:
     """The loop gain by the template's own injection: one frequency per run, starting at
     the template's F_inj and bisecting the 0 dB bracket, until it is tight or the runs
-    run out. The phase margin is read where the gain crosses 0 dB."""
+    run out. The phase margin is read where the gain crosses 0 dB. ``run(vars, out_dir,
+    tag)`` makes a run; the backend's template_run by default."""
     F = ctx.F
+    run = run or (lambda vars_, out_dir, tag: backend.template_run(vars_, out_dir, tag=tag))
     points: list[dict] = []
     f = parse_si(filled["VAR_TEST"].get("F_inj", {}).get("value", "60 kHz"))
     for _ in range(max_runs):
         vars_ = var_request(filled, {**scen["loop_gain"], "F_inj": si(f, "Hz")})
         tag = f"loop_{int(round(f))}"
-        res = backend.template_run(vars_, runs_dir / tag, tag=tag)
+        res = run(vars_, runs_dir / tag, tag)
         data = load_npz(res["npz"])
         t0 = 0.5 * float(data["time"][-1])
         points.append(loop_point(data, f, t0) | {"npz": res["npz"], "elapsed_s": res.get("elapsed_s")})

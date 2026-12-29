@@ -386,7 +386,7 @@ them. The placement has to learn the annotation boxes (the probe can measure the
 measures the pins) and the stubs have to leave room for a name. And the picture is
 matplotlib's fonts and weights, not ADS's: it is the geometry, not the look.
 
-**1.11 The simulation template: fill a sheet a person drew, run it as given. STARTED.**
+**1.11 The simulation template: fill a sheet a person drew, run it as given. DONE.**
 The flow's own simulation sheet had a fault a reader found at once and no check could:
 its ramp-reset switches expect 0-5 V and its comparators give 0-1 V, so phase 1 fires
 once and the output falls. The colleague's template (`vrm_template_wrk`: a generic
@@ -404,12 +404,29 @@ level 1.0002 V. The loop gain by injection at 20 A, five runs bisecting from the
 template's 60 kHz: crossover 69.0 kHz, phase margin 79.4 deg -- the 79-80 deg the
 template's author measured, against the 55.7 deg the flow's own averaged model gave
 for R14. That 55.7 was the old 2 mOhm polymer ESR living on in the model's constants
-while the inputs said 9 mOhm; the template reads the inputs. The report built from the
-template is next: the checks the template can answer (R06, R10, R11/R13, R14, R16, R02,
-S-01, S-02, the efficiency bound) read from its runs, the rest stay INCOMPLETE and say
-why; the startup test cannot run on it as given (its Tran stops at 460 us, the soft
-start takes 2 ms), and its author says the soft start is not monotonic in the first
-0.3 ms.
+while the inputs said 9 mOhm; the template reads the inputs.
+
+The report is built from the template (`suites/buck_template.py`): the standard slot
+list, every number from ten runs of the sheet -- the load step at each input corner, a
+half-load run, five injection runs -- each run kept with the values it was made with and
+the sheet's structure fingerprint and reused while both hold. Measured, iteration 19,
+eight minutes the first time and half a minute after (the runs are reused): regulated
+0.9999-1.0042 V over the corners at both loads; ripple 4.5 mVpp; load step 21.5 mV
+deviation, 41 mVpp; phase margin 79.4 deg at 69 kHz; balance 1.1 %; interleaving exact;
+switch node 15.6 V and VIN pin 16.4 V against 25 V; inductor 25.7 A peak against 60 A
+Isat, 19.4 A RMS against 24.9 A; efficiency 92.3 % at 38 A and 94.0 % at 20 A as upper
+bounds (the template has no gate, driver or bias loss); junction 58 C as a bound. Every
+check stays INCOMPLETE on the flow's own rule -- eighteen of the template's values are
+its own, unsourced, and the efficiency and thermal figures omit losses -- and says so.
+Five checks cannot be answered on the sheet as given and say why: start-up (its Tran is
+460 us, the soft start 2 ms; held), line transient (V_IN is a DC source), short circuit
+(a current-source load), input capacitor RMS current and input impedance (not saved, not
+probed). Two things the sheet told about itself: its generic constant-on-time law runs
+at 458-474 kHz for a 400 kHz setting, the conduction drops lengthening the duty while
+the on-time stays fixed, so the closed-form comparison (S-06) is made at the measured
+frequency and agrees within 3 % where at the nominal one it missed by 12 %; and its
+transient's samples crowd the switching edges, so every level is a time average, not a
+sample average -- a sample average read the light-load efficiency as 228 %.
 
 **Ceiling, stated plainly.** Symbol shapes belong to the ADS library and routing to its
 router. The achievable outcome is a competently arranged ADS schematic, not something that

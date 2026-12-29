@@ -132,11 +132,18 @@ library=..., cell=...)`.
 workspace a person drew, with VAR_DESIGN, VAR_ASSUMED and VAR_TEST blocks), the
 simulation numbers come from it and not from a sheet the flow draws: `run_template`
 fills the three VAR blocks from the iteration's inputs and changes nothing else, runs the
-load-step test first, then `loop_gain` and the steady states. Every number in the report
+load-step test first, then `loop_gain` and the steady states; `verify` then answers every
+check of the standard suite from runs of the template (the load step at each input
+corner, a half-load run, the loop gain by injection -- about ten runs, each reused while
+its values and the sheet's structure are unchanged) and marks the checks the template
+cannot answer INCOMPLETE with the reason: start-up (its Tran is shorter than the soft
+start), line transient (no pulsed source), short circuit (a current-source load), input
+capacitor currents and input impedance (not saved or probed). Every number in the report
 is taken from the template's own dataset, with the values it was run with
-(`sim/inputs/template_vars.json`) and the author's caveats (a generic controller, not the
-design's; values marked assumed). Compare the load step with the guide the template came
-with before anything else.
+(`sim/inputs/template_vars.json`, and `simulated_on` in the results) and the author's
+caveats (a generic controller, not the design's; values marked assumed, which cap a check
+at INCOMPLETE until sourced). Compare the load step with the guide the template came with
+before anything else.
 
 1. `fetch_part_data` per part: fetch, record values with verbatim quotes, `model` for vendor
    capacitor netlists.

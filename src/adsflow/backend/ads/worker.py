@@ -2165,11 +2165,24 @@ def template_run(req: dict) -> dict:
     def read(inst):
         return [[str(k), str(v)] for k, v in inst.parameters["Variable Value"].value]
 
+    def structure(netlist_text: str) -> str:
+        # what the sheet IS, apart from the values it is run with: the netlist with the
+        # VAR blocks' assignments taken out, so a filled template keeps its fingerprint
+        # and a changed circuit does not
+        names = {k for b in blocks.values() for k in b}
+        core = "\n".join(l for l in netlist_text.splitlines()
+                         if not any(l.startswith(n + "=") for n in names) and not l.startswith(";"))
+        return hashlib.sha256(core.encode("utf-8")).hexdigest()[:12]
+
     if req.get("read_only"):
         for inst in design.instances:
             if inst.cell_name == "VAR":
                 blocks[inst.name] = {k: v for k, v in read(inst)}
-        return {"vars": blocks}
+        try:
+            fp = structure(design.generate_netlist())
+        except Exception:
+            fp = None
+        return {"vars": blocks, "structure": fp}
     with de.db.Transaction(design) as tr:
         for inst in design.instances:
             if inst.cell_name != "VAR":
@@ -2205,7 +2218,7 @@ def template_run(req: dict) -> dict:
     np.savez(path, **arrays)
     return {"npz": str(path), "columns": list(arrays), "vars": blocks, "changed": changed,
             "elapsed_s": round(time.time() - t0, 1), "netlist": str(out / f"{req['cell']}.net"),
-            "block": str(key)}
+            "block": str(key), "structure": structure(netlist)}
 
 
 OPS = {"build_schematic": build_schematic, "template_run": template_run, "read_sheet": read_sheet, "read_schematic": read_schematic, "set_fields": set_fields,

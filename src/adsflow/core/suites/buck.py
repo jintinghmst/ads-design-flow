@@ -1589,7 +1589,14 @@ def run(project: str | Path, iteration: int | None = None, settings: Settings = 
     ctx = context(project, iteration, settings)
     project, F = ctx.root, ctx.F
     path = F.inputs / INPUTS_FILE
-    checks = run_slots(slots(ctx), ctx, F.figures)
+    # a project with a simulation template takes every number from it (buck_template);
+    # the flow's own model answers the rest
+    on_template = bool(getattr(ctx.backend, "has_template", lambda: False)())
+    if on_template:
+        from . import buck_template as bt
+        checks = run_slots(bt.slots(ctx), ctx, F.figures)
+    else:
+        checks = run_slots(slots(ctx), ctx, F.figures)
     if extra is not None:
         for c in extra(ctx):
             c.name = c.name if c.name.startswith("X-") else f"X- {c.name}"
@@ -1600,7 +1607,7 @@ def run(project: str | Path, iteration: int | None = None, settings: Settings = 
                  f"{ctx.backend.name} backend)",
                  checks=checks, notes=header.notes())
     try:
-        rep.notes.append("Closed-loop checks: " + ctx.model_note + ".")
+        rep.notes.append("Closed-loop checks: " + (bt.note(ctx) if on_template else ctx.model_note) + ".")
     except Exception:
         rep.notes.append("Closed-loop checks: no controller model could be built (see R-01).")
     if ctx.assumed_defaults:
@@ -1619,6 +1626,10 @@ def run(project: str | Path, iteration: int | None = None, settings: Settings = 
                      "schematic": ctx.sch,
                      "schematic_fingerprint": ctx.backend.schematic_fingerprint() if ctx.sch else None,
                      "board_fingerprint": ctx.backend.board_fingerprint() if ctx.board is not None else None}
+    if on_template:
+        R = bt.runs(ctx)
+        data["suite"]["simulated_on"] = {"template": R.sheet, "structure": R.structure,
+                                         "vars": str(R.vars_path), "runs": str(R.runs_dir)}
     Path(js).write_text(json.dumps(data, indent=1), encoding="utf-8")
     counts = {s: sum(c.status == s for c in checks) for s in ("PASS", "FAIL", "INCOMPLETE")}
     return {"verdict": rep.verdict, "counts": counts, "checks": [c.name for c in checks],
