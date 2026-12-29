@@ -2,6 +2,7 @@
 disk, refusing cleanly when ADS is missing), plus integration tests that run only where
 HPEESOF_DIR points at an ADS installation."""
 import json
+import os
 import math
 
 import pytest
@@ -447,3 +448,40 @@ def test_a_declared_pinout_is_drawn_as_planned_and_read_back_so(tmp_path):
     from adsflow.core import sheetview
     png = sheetview.render(geom, tmp_path / "sheet.png", "test")
     assert png.is_file() and png.stat().st_size > 10000
+
+
+@pytest.mark.ads
+def test_the_template_is_filled_and_simulated_as_it_is(tmp_path):
+    """The simulation template (a sheet a person drew; ADSFLOW_TEMPLATE names its
+    workspace) is run with only its VAR blocks' values changed: the values read back are
+    the ones set, a variable the block lacks is refused, the transient block's columns
+    carry the load voltage and the phase signals, and the load voltage regulates."""
+    import os
+    import shutil
+    from pathlib import Path
+    src = os.environ.get("ADSFLOW_TEMPLATE")
+    if not src or not Path(src).is_dir():
+        pytest.skip("ADSFLOW_TEMPLATE does not name a template workspace")
+    shutil.copytree(src, tmp_path / "tmpl_wrk")
+    for lock in (tmp_path / "tmpl_wrk").rglob("*.cdslck"):   # a lock copied from a sheet in use
+        lock.unlink()
+    (tmp_path / "adsflow.json").write_text(json.dumps({
+        "backend": "ads", "workspace": "buck_wrk", "library": "buck_lib", "cell": "buck",
+        "template": {"workspace": "tmpl_wrk", "library": "vrm_template_lib", "cell": "vrm_top"}}), encoding="utf-8")
+    b = open_backend(tmp_path)
+    assert b.has_template()
+    before = b.template_run({}, tmp_path / "runs", read_only=True)["vars"]
+    assert set(before) == {"VAR_DESIGN", "VAR_ASSUMED", "VAR_TEST"} and "I_high" in before["VAR_TEST"]
+    with pytest.raises(RuntimeError, match="has no variable"):
+        b.template_run({"VAR_TEST": {"NotAVariable": "1"}}, tmp_path / "runs", tag="bad")
+    res = b.template_run({"VAR_TEST": {"I_high": "30", "T_width": "100 usec"}}, tmp_path / "runs", tag="step")
+    assert res["vars"]["VAR_TEST"]["I_high"] == "30" and res["vars"]["VAR_TEST"]["T_width"] == "100 usec"
+    assert res["changed"] == ["VAR_TEST"] and res["block"].endswith(".TRAN")
+    assert {"time", "VLOAD", "VOUT", "VSP", "CS1", "CS2", "PWM1", "PWM2", "SW1", "SW2"} <= set(res["columns"])
+    from adsflow.core import template as tp
+    data = tp.load_npz(res["npz"])
+    assert data["time"][-1] > 100e-6
+    late = data["VLOAD"][data["time"] > 0.5 * data["time"][-1]]
+    assert 0.9 < late.mean() < 1.1, "the template regulates at its set point"
+    again = b.template_run({}, tmp_path / "runs", read_only=True)["vars"]
+    assert again["VAR_TEST"]["I_high"] == "30", "the values set stay on the sheet"

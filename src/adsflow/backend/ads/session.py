@@ -101,6 +101,39 @@ class AdsBackend:
     def has_schematic(self) -> bool:
         return self._view("schematic").is_dir()
 
+    # ── the simulation template (a sheet a person drew; see core/template.py) ──
+    def template(self) -> dict | None:
+        """The template workspace adsflow.json names ("template": {workspace, library,
+        cell}; the workspace path relative to the project), or None."""
+        cfg = config(self.project).get("template")
+        if not cfg:
+            return None
+        ws = Path(cfg.get("workspace") or "vrm_template_wrk")
+        ws = ws if ws.is_absolute() else self.project / ws
+        return {"workspace": str(ws), "library": cfg.get("library") or "vrm_template_lib",
+                "cell": cfg.get("cell") or "vrm_top"}
+
+    def has_template(self) -> bool:
+        t = self.template()
+        return bool(t) and Path(t["workspace"]).is_dir()
+
+    def template_run(self, vars: dict, out_dir: str | Path, tag: str = "run",
+                     read_only: bool = False) -> dict:
+        """Fill the template's VAR blocks ({block: {variable: value text}}) and simulate it
+        as it is; see worker.template_run. ``read_only`` only reads the blocks."""
+        t = self.template()
+        if not t or not Path(t["workspace"]).is_dir():
+            raise ValueError('no template workspace: name it in adsflow.json as "template": '
+                             '{"workspace": "...", "library": "...", "cell": "..."}')
+        try:
+            return call_worker({"op": "template_run", **t, "vars": vars, "out_dir": str(out_dir),
+                                "tag": tag, "read_only": read_only})
+        except RuntimeError as e:
+            if "Unable to lock" in str(e):
+                raise RuntimeError(f"the template's sheet {t['library']}:{t['cell']} is locked: it is open "
+                                   f"elsewhere (the ADS GUI, or another run); close it and run again") from e
+            raise
+
     def schematic_fingerprint(self) -> str | None:
         return tree_hash(self._view("schematic"))
 

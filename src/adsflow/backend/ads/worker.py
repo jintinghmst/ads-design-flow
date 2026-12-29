@@ -17,6 +17,7 @@ import json
 import math
 import re
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -2141,7 +2142,73 @@ def read_sheet(req: dict) -> dict:
             "labels": labels}
 
 
-OPS = {"build_schematic": build_schematic, "read_sheet": read_sheet, "read_schematic": read_schematic, "set_fields": set_fields,
+def template_run(req: dict) -> dict:
+    """Fill the VAR blocks of a template sheet and simulate it as it is.
+
+    req: workspace (the template's), library, cell, vars {VAR instance name: {variable:
+    value text}}, out_dir, tag, read_only. Only the values of variables the blocks already
+    have are changed -- a variable the block does not have is refused, because the
+    template's rule is that nothing but values changes -- then the cell is netlisted and
+    run with its own simulation controller, and every column of its transient block is
+    written to out_dir/<tag>.npz. ``read_only`` returns the blocks' values and runs
+    nothing. The blocks' values after the change come back with the result, so a report
+    can say what the sheet was run with."""
+    de, db_uu = _de()
+    ws = _workspace(req)
+    name = f"{req['library']}:{req['cell']}:schematic"
+    wanted = req.get("vars") or {}
+    design = db_uu.open_design(name, de.db.DesignMode.READ_ONLY if req.get("read_only")
+                               else de.db.DesignMode.APPEND)
+    blocks: dict = {}
+    changed: list = []
+
+    def read(inst):
+        return [[str(k), str(v)] for k, v in inst.parameters["Variable Value"].value]
+
+    if req.get("read_only"):
+        for inst in design.instances:
+            if inst.cell_name == "VAR":
+                blocks[inst.name] = {k: v for k, v in read(inst)}
+        return {"vars": blocks}
+    with de.db.Transaction(design) as tr:
+        for inst in design.instances:
+            if inst.cell_name != "VAR":
+                continue
+            current = read(inst)
+            want = wanted.get(inst.name) or {}
+            unknown = sorted(set(want) - {k for k, _ in current})
+            if unknown:
+                raise ValueError(f"{inst.name} has no variable {unknown}: the template's blocks are "
+                                 f"changed by value only, and these are not in it")
+            new = [[k, str(want.get(k, v))] for k, v in current]
+            if new != current:
+                inst.parameters["Variable Value"].value = new
+                changed.append(inst.name)
+            blocks[inst.name] = {k: v for k, v in new}
+        tr.commit()
+    design.save_design()
+    import numpy as np
+    from keysight.edatoolbox import ads
+    import keysight.ads.dataset as dataset
+    out = Path(req["out_dir"])
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    netlist = design.generate_netlist()
+    (out / f"{req['cell']}.net").write_text(netlist, encoding="utf-8")
+    ads.CircuitSimulator().run_netlist(netlist, output_dir=str(out))
+    data = dataset.open(out / f"{req['cell']}.ds")
+    key = next(k for k in data.keys() if str(k).endswith(".TRAN"))
+    frame = data[key].to_dataframe().reset_index()
+    arrays = {str(c): np.real(frame[c].to_numpy()).astype(float) for c in frame.columns}
+    tag = req.get("tag") or req["cell"]
+    path = out / f"{tag}.npz"
+    np.savez(path, **arrays)
+    return {"npz": str(path), "columns": list(arrays), "vars": blocks, "changed": changed,
+            "elapsed_s": round(time.time() - t0, 1), "netlist": str(out / f"{req['cell']}.net"),
+            "block": str(key)}
+
+
+OPS = {"build_schematic": build_schematic, "template_run": template_run, "read_sheet": read_sheet, "read_schematic": read_schematic, "set_fields": set_fields,
        "pin_positions": pin_positions,
        "start_board": start_board, "place": place, "add_copper": add_copper, "read_board": read_board,
        "transient": transient, "doctor": doctor}

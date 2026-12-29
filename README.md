@@ -56,7 +56,7 @@ claude mcp add adsflow -- adsflow-mcp
 or install the repository as a plugin (`.claude-plugin/plugin.json`), which adds the server and
 the `skills/`. The tools: `create_project`, `write_spec`, `write_part_selection`,
 `build_schematic`, `set_part_fields`, `read_schematic`, `fetch_part_data`,
-`arrange_schematic`, `render_schematic`, `verify`, `review_sheet`, `write_schematic_review`, `approve_record`, `design_status`, `start_layout`,
+`arrange_schematic`, `render_schematic`, `run_template`, `verify`, `review_sheet`, `write_schematic_review`, `approve_record`, `design_status`, `start_layout`,
 `start_board`, `place_parts`, `route_board`, `read_board`.
 
 ## Development

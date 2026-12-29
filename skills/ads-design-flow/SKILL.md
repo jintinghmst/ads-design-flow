@@ -128,6 +128,16 @@ library=..., cell=...)`.
 
 ## Stage 3: schematic simulation and review
 
+**Where the project has a simulation template** (adsflow.json names it as "template": a
+workspace a person drew, with VAR_DESIGN, VAR_ASSUMED and VAR_TEST blocks), the
+simulation numbers come from it and not from a sheet the flow draws: `run_template`
+fills the three VAR blocks from the iteration's inputs and changes nothing else, runs the
+load-step test first, then `loop_gain` and the steady states. Every number in the report
+is taken from the template's own dataset, with the values it was run with
+(`sim/inputs/template_vars.json`) and the author's caveats (a generic controller, not the
+design's; values marked assumed). Compare the load step with the guide the template came
+with before anything else.
+
 1. `fetch_part_data` per part: fetch, record values with verbatim quotes, `model` for vendor
    capacitor netlists.
 2. `verify(write_template=True)` writes `iteration<N>/sim/inputs/buck_design.json` with the

@@ -386,6 +386,31 @@ them. The placement has to learn the annotation boxes (the probe can measure the
 measures the pins) and the stubs have to leave room for a name. And the picture is
 matplotlib's fonts and weights, not ADS's: it is the geometry, not the look.
 
+**1.11 The simulation template: fill a sheet a person drew, run it as given. STARTED.**
+The flow's own simulation sheet had a fault a reader found at once and no check could:
+its ramp-reset switches expect 0-5 V and its comparators give 0-1 V, so phase 1 fires
+once and the output falls. The colleague's template (`vrm_template_wrk`: a generic
+constant-on-time controller, one power-stage cell per phase, the input network, both
+output banks, the load path, a pulsed load and an injection source, with three VAR
+blocks) replaces it, under its author's rule: change values only in the three VAR
+blocks. `core/template.py` fills the blocks from the iteration's inputs and says where
+each value came from (23 of 48 from the inputs with sources, the rest the template's
+own, marked so); `run_template` runs the load-step test first, then the loop gain by the
+template's own injection (one frequency per run, bisected to 0 dB), and takes every
+number from the template's dataset. Measured, iteration 19, 37 s per run: the load step
+2 -> 38 -> 2 A at 2 A/us dips to 0.980 V and rises to 1.022 V about 1.000 V, within the
+0.965-1.035 V window and the 35 mV deviation limit, 4.0 mVpp ripple before the step,
+level 1.0002 V. The loop gain by injection at 20 A, five runs bisecting from the
+template's 60 kHz: crossover 69.0 kHz, phase margin 79.4 deg -- the 79-80 deg the
+template's author measured, against the 55.7 deg the flow's own averaged model gave
+for R14. That 55.7 was the old 2 mOhm polymer ESR living on in the model's constants
+while the inputs said 9 mOhm; the template reads the inputs. The report built from the
+template is next: the checks the template can answer (R06, R10, R11/R13, R14, R16, R02,
+S-01, S-02, the efficiency bound) read from its runs, the rest stay INCOMPLETE and say
+why; the startup test cannot run on it as given (its Tran stops at 460 us, the soft
+start takes 2 ms), and its author says the soft start is not monotonic in the first
+0.3 ms.
+
 **Ceiling, stated plainly.** Symbol shapes belong to the ADS library and routing to its
 router. The achievable outcome is a competently arranged ADS schematic, not something that
 looks hand-drawn.

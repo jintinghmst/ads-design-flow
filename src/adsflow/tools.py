@@ -273,6 +273,34 @@ def verify(project_dir: str, circuit: str = "buck", iteration: int | None = None
     return suites.run(project_dir, circuit, iteration) | {"next": design.status(project_dir)["next"]}
 
 
+def run_template(project_dir: str, iteration: int | None = None, tests: list | None = None) -> dict:
+    """Simulate the design on the simulation template -- the sheet a person drew, named
+    in adsflow.json as "template" -- with its three VAR blocks (VAR_DESIGN, VAR_ASSUMED,
+    VAR_TEST) filled from iteration<N>/sim/inputs/buck_design.json and nothing else
+    changed, and take every number from the template's own dataset. ``tests``, run in
+    order (default: the load step alone, which is run first):
+    "load_step": the specification's load step; VLOAD against the load-transient limits,
+    the regulated level and ripple before the step, phase balance, interleaving, the
+    switch-node and inductor-current peaks, and an efficiency upper bound;
+    "loop_gain": the template's injection source at one frequency per run, bisected to
+    the 0 dB crossing: crossover and phase margin against the loop-stability limit;
+    "light_load" and "full_load": the steady states at the step's two levels.
+    Writes sim/results/template_<test>.json, sim/figures/template_<test>.png, and
+    sim/inputs/template_vars.json (every value set, with its source; the template's own
+    values where the inputs give none). The template is a generic controller, not the
+    design's; its author's assumptions travel with the numbers. Needs ADS."""
+    from .core import template as tp
+    from .core.suites import buck
+    design.require_stage(project_dir, 2)
+    backend = open_backend(project_dir)
+    if not hasattr(backend, "template_run") or not backend.has_template():
+        from .core.circuit import SimulationUnavailable
+        raise SimulationUnavailable("the simulation template needs Keysight ADS and a template workspace "
+                                    'named in adsflow.json ("template")')
+    ctx = buck.context(project_dir, iteration)
+    return tp.run_tests(backend, ctx, tests or ["load_step"]) | {"next": design.status(project_dir)["next"]}
+
+
 def review_sheet(project_dir: str, iteration: int | None = None) -> dict:
     """Draw the closed-loop simulation sheet from the real parts, read it back out of ADS,
     check it and render it: iteration<N>/sim/figures/simsheet.png and simsheet_review.json.
@@ -483,4 +511,4 @@ TOOLS = [create_project, write_spec, write_part_selection, write_schematic_revie
          render_schematic,
          design_status, read_schematic, build_schematic, set_part_fields, fetch_part_data, verify,
          start_layout, start_board, place_parts, route_board, read_board, pin_positions,
-         export_bom, review_sheet, arrange_schematic]
+         export_bom, review_sheet, arrange_schematic, run_template]
