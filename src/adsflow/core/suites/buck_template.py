@@ -51,9 +51,12 @@ class TemplateRuns:
         self._steps: dict[float, dict] = {}
         self._half: dict | None = None
         self._loop: dict | None = None
-        # the values as provenance: a sourced value is a source, the template's own an assumption
+        # The values as provenance: a sourced value is a source, the template's own an
+        # assumption. The test block is not an input -- a step's timing or an injection
+        # frequency is a choice of what to ask, not a claim about the design -- so only
+        # the design and assumed blocks count.
         self.inputs: dict[str, Param] = {}
-        for block in tp.BLOCKS:
+        for block in ("VAR_DESIGN", "VAR_ASSUMED"):
             for name, e in self.filled[block].items():
                 src = e["source"] if e["source"] not in ("unsourced", "") and not e["source"].startswith(OWN) else ""
                 try:

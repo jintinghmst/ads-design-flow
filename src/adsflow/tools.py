@@ -314,6 +314,13 @@ def review_sheet(project_dir: str, iteration: int | None = None) -> dict:
     from .core import partsheet, sheetreview
     from .core.suites import buck
     design.require_stage(project_dir, 2)
+    backend = open_backend(project_dir)
+    if getattr(backend, "has_template", lambda: False)():
+        t = backend.template()
+        return {"superseded": f"this project simulates on the template {t['library']}:{t['cell']}; the flow's "
+                              "own simulation sheet is not drawn for it. Use run_template and verify, and "
+                              "render_schematic for the picture of the schematic.",
+                "next": design.status(project_dir)["next"]}
     ctx = buck.context(project_dir, iteration)
     rep = sheetreview.review(open_backend(project_dir), partsheet.sheet_design_from(ctx), ctx.F.figures)
     keep = ("verdict", "readable", "picture", "review", "parts", "wire_segments", "repeat_alignment")

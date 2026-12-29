@@ -412,12 +412,15 @@ half-load run, five injection runs -- each run kept with the values it was made 
 the sheet's structure fingerprint and reused while both hold. Measured, iteration 19,
 eight minutes the first time and half a minute after (the runs are reused): regulated
 0.9999-1.0042 V over the corners at both loads; ripple 4.5 mVpp; load step 21.5 mV
-deviation, 41 mVpp; phase margin 79.4 deg at 69 kHz; balance 1.1 %; interleaving exact;
+deviation, 41 mVpp; phase margin 79.5 deg at 69 kHz; balance 1.3 %; interleaving exact;
 switch node 15.6 V and VIN pin 16.4 V against 25 V; inductor 25.7 A peak against 60 A
-Isat, 19.4 A RMS against 24.9 A; efficiency 92.3 % at 38 A and 94.0 % at 20 A as upper
-bounds (the template has no gate, driver or bias loss); junction 58 C as a bound. Every
-check stays INCOMPLETE on the flow's own rule -- eighteen of the template's values are
-its own, unsourced, and the efficiency and thermal figures omit losses -- and says so.
+Isat, 19.5 A RMS against 24.9 A; efficiency 92.9 % at 38 A and 94.0 % at 20 A as upper
+bounds (the template has no gate, driver or bias loss); junction 55 C as a bound, with
+the POSCAP and the input electrolytic quoted from their datasheets (9 mOhm, 3.9 A; 0.16
+Ohm at 100 kHz, 0.6 A). Every check stays INCOMPLETE on the flow's own rule -- fourteen
+of the template's values are its own and unsourced (the layout parasitics, the switch
+capacitance and dead time, the model's sense and ramp constants, the capacitors' ESLs and
+derating), and the efficiency and thermal figures omit losses -- and says so.
 Five checks cannot be answered on the sheet as given and say why: start-up (its Tran is
 460 us, the soft start 2 ms; held), line transient (V_IN is a DC source), short circuit
 (a current-source load), input capacitor RMS current and input impedance (not saved, not
