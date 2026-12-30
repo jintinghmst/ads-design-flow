@@ -38,9 +38,14 @@ UNIT_TEXT = {"s": "sec", "ohm": "Ohm", "Ohm": "Ohm", "H": "H", "F": "F", "V": "V
 
 
 def si(value: float, unit: str = "") -> str:
-    """A value the way the template writes one: ``1.15 mOhm``, ``160 nH``, ``55 nsec``."""
+    """A value the way the template writes one: ``1.15 mOhm``, ``160 nH``, ``55 nsec``;
+    a bare number as ``36``, ``12600`` or ``2e6`` (its author's spelling, not ``2e+06``)."""
     if not unit:
-        return f"{value:.6g}"
+        s = f"{float(value):.6g}"
+        if "e" in s:
+            mant, exp = s.split("e")
+            s = f"{mant}e{int(exp)}"
+        return s
     mag = abs(float(value))
     scale, prefix = 1.0, ""
     if mag > 0:
@@ -98,6 +103,17 @@ def groups_of(ctx, role: str) -> list[dict]:
 def _parallel(values):
     vs = [v for v in values if v]
     return 1 / sum(1 / v for v in vs) if vs else None
+
+
+ASSUMPTION_MARKS = ("MODELLING CHOICE", "NO DATASHEET BASIS")
+
+
+def declared_assumption(source: str) -> bool:
+    """A source text that says it is not one. The flow records its own modelling choices
+    with their reason so they stay visible; the reason is not a datasheet, and such a
+    value does not displace the template author's own assumption of the same thing."""
+    s = (source or "").upper()
+    return any(m in s for m in ASSUMPTION_MARKS)
 
 
 def fill(ctx, current: dict | None = None) -> dict:
@@ -166,7 +182,7 @@ def fill(ctx, current: dict | None = None) -> dict:
     for name, key, unit in (("R_on_HS", "rds_hs", "ohm"), ("R_on_LS", "rds_ls", "ohm"), ("T_dead", "t_dead", "s"),
                             ("C_sw", "c_sw", "F"), ("Tau_ramp", "tau_ramp", "s")):
         p = ctx.p("ic", key)
-        if p is not None and _src(p):
+        if p is not None and _src(p) and not declared_assumption(_src(p)):
             put("VAR_ASSUMED", name, _val(p), unit, _src(p))
     r_src = ctx.p("source", "r")
     if r_src is not None and _src(r_src):
@@ -242,10 +258,42 @@ def plateau(t, x, t0, t1) -> dict:
             "pp": float(seg.max() - seg.min())}
 
 
+LOAD_RETURN = "LGND"
+
+
+def load_voltage(data: dict):
+    """The voltage across the load: VLOAD against the load's own return (LGND) when the
+    dataset has it, else VLOAD against ground. The template's return path (R_ret, L_ret)
+    lifts LGND by the load current's drop -- 3.8 mV at 38 A on the sheet as sent -- which
+    neither the load nor the controller's remote sense (VSP, VSN) sees; read against
+    ground, the 38 A level came out 4 mV high."""
+    v = data["VLOAD"]
+    return v - data[LOAD_RETURN] if LOAD_RETURN in data else v
+
+
+def load_voltage_name(data: dict) -> str:
+    return f"VLOAD - {LOAD_RETURN}" if LOAD_RETURN in data else "VLOAD"
+
+
+def step_times(vars_: dict) -> dict:
+    """When the load moves. The rise starts at T_step and takes |I_high - I_low| / Slew;
+    the pulse's Width is the time at the high level, the edges excluded (ADS's ItPulse,
+    as SPICE's PW), so the fall starts at T_step + ramp + T_width and ends a ramp later:
+    258 and 276 us for the template's 60 us, 18 us ramp and 180 us width, read off its
+    inductor currents."""
+    test = vars_["VAR_TEST"]
+    t_step, t_width = parse_si(test["T_step"]), parse_si(test["T_width"])
+    i_low, i_high, slew = parse_si(test["I_low"]), parse_si(test["I_high"]), parse_si(test["Slew"])
+    ramp = abs(i_high - i_low) / slew if slew else 0.0
+    return {"t_step_s": t_step, "t_width_s": t_width, "ramp_s": ramp, "i_low_a": i_low, "i_high_a": i_high,
+            "slew_a_per_s": slew, "rise": [t_step, t_step + ramp],
+            "fall": [t_step + ramp + t_width, t_step + 2 * ramp + t_width]}
+
+
 def _settle(t, v, t_from, centre, band, t_to=None) -> float | None:
     """Seconds after ``t_from`` until v stays within ``band`` of ``centre`` for the rest
-    of the window (to ``t_to``, else the end); None when it never does."""
-    m = (t >= t_from) & (t <= (t_to if t_to is not None else t[-1]))
+    of the window (up to ``t_to``, else the end); None when it never does."""
+    m = (t >= t_from) & (t < (t_to if t_to is not None else t[-1]))
     tt, vv = t[m], v[m]
     if not len(tt):
         return None
@@ -257,30 +305,33 @@ def _settle(t, v, t_from, centre, band, t_to=None) -> float | None:
 
 
 def load_step(data: dict, vars_: dict) -> dict:
-    """The load-step test read off VLOAD: the regulated level before the step, the ripple
-    there, the excursions on the rising and the falling edge, and how long each takes to
-    settle; every number in volts and seconds, with the windows it came from."""
-    t, v = data["time"], data["VLOAD"]
-    test = vars_["VAR_TEST"]
+    """The load-step test read off the voltage across the load: the regulated level
+    before the step, the ripple there, the excursions on the rising and the falling edge,
+    and how long each takes to settle after its ramp ends; every number in volts and
+    seconds, with the windows it came from."""
+    t, v = data["time"], load_voltage(data)
     vset = parse_si(vars_["VAR_DESIGN"]["Vout_set"])
-    t_step, t_width = parse_si(test["T_step"]), parse_si(test["T_width"])
-    i_low, i_high, slew = parse_si(test["I_low"]), parse_si(test["I_high"]), parse_si(test["Slew"])
-    ramp = abs(i_high - i_low) / slew if slew else 0.0
+    st = step_times(vars_)
+    t_step, ramp = st["t_step_s"], st["ramp_s"]
+    fall0, fall1 = st["fall"]
     t_end = float(t[-1])
     pre = plateau(t, v, max(0.0, t_step - 20e-6), t_step)
-    up = plateau(t, v, t_step, min(t_step + t_width, t_end))
-    down = plateau(t, v, t_step + t_width, t_end)
+    up = plateau(t, v, t_step, min(fall0, t_end))
+    down = plateau(t, v, fall0, t_end)
     band = SETTLE_BAND * vset
     return {
-        "set_point_v": vset, "i_low_a": i_low, "i_high_a": i_high, "slew_a_per_s": slew, "ramp_s": ramp,
-        "t_step_s": t_step, "t_width_s": t_width, "t_end_s": t_end,
+        "set_point_v": vset, "load_voltage": load_voltage_name(data),
+        **{k: st[k] for k in ("i_low_a", "i_high_a", "slew_a_per_s", "ramp_s", "t_step_s", "t_width_s")},
+        "t_end_s": t_end,
+        "windows_s": {"before": [max(0.0, t_step - 20e-6), t_step], "high": [t_step + ramp, fall0],
+                      "after": [fall1, t_end]},
         "before": {"window_s": [max(0.0, t_step - 20e-6), t_step], **pre},
-        "step_up": {"window_s": [t_step, min(t_step + t_width, t_end)], **up,
+        "step_up": {"window_s": [t_step, min(fall0, t_end)], **up,
                     "undershoot_v": float(vset - up["min"]),
-                    "settle_s": _settle(t, v, t_step + ramp, vset, band, t_step + t_width)},
-        "step_down": {"window_s": [t_step + t_width, t_end], **down,
+                    "settle_s": _settle(t, v, t_step + ramp, vset, band, fall0)},
+        "step_down": {"window_s": [fall0, t_end], **down,
                       "overshoot_v": float(down["max"] - vset),
-                      "settle_s": _settle(t, v, t_step + t_width + ramp, vset, band)},
+                      "settle_s": _settle(t, v, fall1, vset, band)},
         "deviation_max_v": float(max(abs(up["min"] - vset), abs(up["max"] - vset),
                                      abs(down["min"] - vset), abs(down["max"] - vset))),
         "excursion_pp_v": float(max(up["max"], down["max"]) - min(up["min"], down["min"])),
@@ -336,22 +387,30 @@ def _rising(t, x, level: float = 0.5):
 
 
 def efficiency(data: dict, vars_: dict, t0: float, t1: float, i_load: float) -> dict | None:
-    """P_out / P_in over the window from the input source current and the load current
-    the test set. The template models conduction, dead-time and capacitor losses and no
-    gate or driver loss, so this is an upper bound and is marked as one."""
+    """P_out / P_in over the window: P_out from the voltage across the load and the load
+    current the test set, P_in from the source current at the board's input, after the
+    template's source resistance. The template models conduction, dead-time and capacitor
+    losses and no gate or driver loss, so this is an upper bound and is marked as one."""
     vin_i = data.get("V_IN.i")
     if vin_i is None:
         return None
-    t, v = data["time"], data["VLOAD"]
+    t, v = data["time"], load_voltage(data)
     m = _window(t, t0, t1)
     vin = parse_si(vars_["VAR_DESIGN"]["Vin"])
+    r_source = parse_si((vars_.get("VAR_ASSUMED") or {}).get("R_source", "0"))
     # the mean of the signed current, not of its magnitude: at light load the ripple the
     # input network lets through swings about a small mean, and a magnitude mean counts
     # the swing as power
-    p_in = vin * abs(tmean(t, vin_i, m))
+    p_source = vin * abs(tmean(t, vin_i, m))
+    # the template's R_source stands for the supply's cable and connector; what it
+    # dissipates (R x the mean of i^2) never reaches the board and is not the converter's
+    p_lost = r_source * tmean(t, vin_i ** 2, m)
+    p_in = p_source - p_lost
     p_out = tmean(t, v, m) * i_load
-    return {"p_in_w": p_in, "p_out_w": p_out, "efficiency": p_out / p_in if p_in else None,
-            "note": "no gate, driver or controller loss in the template: an upper bound"}
+    return {"p_in_w": p_in, "p_source_w": p_source, "p_source_loss_w": p_lost, "p_out_w": p_out,
+            "efficiency": p_out / p_in if p_in else None,
+            "note": "P_in at the board, after the template's source resistance; no gate, driver or "
+                    "controller loss in the template: an upper bound"}
 
 
 # ── the loop gain, by the template's injection ────────────────────────────
@@ -422,7 +481,7 @@ def plot_load_step(data: dict, result: dict, path: str | Path, limits: dict | No
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    t, v = data["time"] * 1e6, data["VLOAD"]
+    t, v = data["time"] * 1e6, load_voltage(data)
     fig, axes = plt.subplots(3, 1, figsize=(10, 9), sharex=True)
     ax = axes[0]
     ax.plot(t, v, lw=0.8, color="#1f77b4")
@@ -431,7 +490,7 @@ def plot_load_step(data: dict, result: dict, path: str | Path, limits: dict | No
         if limits and limits.get(key) is not None:
             ax.axhline(limits[key], color="#d62728", ls=style, lw=0.8)
     ax.axhline(vset, color="#888888", lw=0.5)
-    ax.set_ylabel("VLOAD (V)")
+    ax.set_ylabel(f"{result.get('load_voltage', load_voltage_name(data))} (V)")
     ax.set_ylim(vset - 0.06, vset + 0.06)
     ax.set_title(title or "Load step: voltage at the load")
     ax = axes[1]
@@ -494,9 +553,7 @@ def plot_views(data: dict, vars_: dict, prefix: str | Path, where: str = "") -> 
     import matplotlib.pyplot as plt
     prefix = Path(prefix)
     t = data["time"]
-    test = vars_["VAR_TEST"]
-    t_step, t_width = parse_si(test["T_step"]), parse_si(test["T_width"])
-    w0 = t_step + t_width - 40e-6
+    w0 = step_times(vars_)["fall"][0] - 40e-6              # late on the high plateau
     m = (t >= w0) & (t <= w0 + 10e-6)
     out = {}
 
@@ -515,9 +572,9 @@ def plot_views(data: dict, vars_: dict, prefix: str | Path, where: str = "") -> 
         plt.close(fig)
         return str(path)
 
-    v = data["VLOAD"]
+    v = load_voltage(data)
     out["Output voltage ripple (AC part)"] = save(
-        "ripple", "Load voltage, AC part, 10 us at the high load",
+        "ripple", f"Load voltage ({load_voltage_name(data)}), AC part, 10 us at the high load",
         lambda ax: ax.plot(t[m] * 1e6, (v[m] - v[m].mean()) * 1e3, lw=0.8), "mV")
     out["Inductor current"] = save(
         "phase_currents", "Phase currents (current-sense outputs, 1 mV = 1 A)",
@@ -599,16 +656,17 @@ def run_tests(backend, ctx, tests: list[str]) -> dict:
             ls["limits"] = {"load_transient": lim, "ripple": ripple, "accuracy": acc}
             result["load_step"] = ls
             # the steady plateaus on either side of the step
-            result["at_high_load"] = stage_numbers(data, test_vars, t_step + 0.5 * t_width, t_step + t_width)
+            hi0, hi1 = ls["windows_s"]["high"]
+            result["at_high_load"] = stage_numbers(data, test_vars, 0.5 * (hi0 + hi1), hi1)
             result["at_low_load"] = stage_numbers(data, test_vars, max(0.0, t_step - 20e-6), t_step)
-            result["efficiency_at_high_load"] = efficiency(data, test_vars, t_step + 0.5 * t_width, t_step + t_width, i_high)
+            result["efficiency_at_high_load"] = efficiency(data, test_vars, 0.5 * (hi0 + hi1), hi1, i_high)
             fig = plot_load_step(data, ls, F.figures / "template_load_step.png",
                                  {"abs_lo": lim["abs_lo"]["value"], "abs_hi": lim["abs_hi"]["value"]},
                                  f"Load step {i_low:g} A -> {i_high:g} A -> {i_low:g} A on the template")
             result["figure"] = str(fig)
         else:
             win = (0.5 * t_end, t_end)
-            result["steady"] = plateau(data["time"], data["VLOAD"], *win)
+            result["steady"] = plateau(data["time"], load_voltage(data), *win)
             result["stage"] = stage_numbers(data, test_vars, *win)
             result["efficiency"] = efficiency(data, test_vars, *win, i_high)
             fig = plot_load_step(data, {"set_point_v": vset}, F.figures / f"template_{test}.png",

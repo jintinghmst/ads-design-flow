@@ -79,11 +79,14 @@ class StubCtx:
 def _step_data(vin: float, i_low=2.0, i_high=38.0, t_step=60e-6, t_width=180e-6, fsw=400e3):
     t = np.linspace(0, 460e-6, 46001)
     v = np.full_like(t, VSET + 0.0002) + 0.002 * np.sin(2 * np.pi * 2 * fsw * t)
-    up = (t >= t_step) & (t < t_step + t_width)
+    ramp = abs(i_high - i_low) / 2e6                                       # the test's 2 A/us
+    t_fall = t_step + ramp + t_width                                       # ADS: the width is the time at the high level
+    up = (t >= t_step) & (t < t_fall)
     v[up] -= 0.020 * np.exp(-(t[up] - t_step) / 30e-6)
-    down = t >= t_step + t_width
-    v[down] += 0.021 * np.exp(-(t[down] - t_step - t_width) / 30e-6)
+    down = t >= t_fall
+    v[down] += 0.021 * np.exp(-(t[down] - t_fall) / 30e-6)
     load = np.where(up, i_high, i_low)
+    lgnd = 1e-4 * load                                                     # the return path's drop, 0.1 mOhm
     ripple = 14.0 * ((t * fsw) % 1.0 - 0.5)
     cs1 = 1e-3 * (load / 2 * 0.98 + ripple)
     cs2 = 1e-3 * (load / 2 * 1.02 + 14.0 * (((t * fsw) + 0.5) % 1.0 - 0.5))
@@ -92,7 +95,8 @@ def _step_data(vin: float, i_low=2.0, i_high=38.0, t_step=60e-6, t_width=180e-6,
     sw1 = vin * pwm1 + 1.3 * pwm1 - 0.8 * (1 - pwm1) * 0.1
     sw2 = vin * pwm2 + 1.3 * pwm2
     vin_i = -(load * VSET / 0.92) / vin                       # 92 % efficient
-    return {"time": t, "VLOAD": v, "VOUT": v + 0.001, "VSP": v, "CS1": cs1, "CS2": cs2, "PWM1": pwm1, "PWM2": pwm2,
+    return {"time": t, "VLOAD": v + lgnd, "LGND": lgnd, "VOUT": v + 0.001, "VSP": v + lgnd, "CS1": cs1, "CS2": cs2,
+            "PWM1": pwm1, "PWM2": pwm2,
             "SW1": sw1, "SW2": sw2, "VIC": np.full_like(t, vin + 0.4), "V_IN.i": vin_i}
 
 
@@ -120,19 +124,22 @@ class StubRuns:
         if vin not in self._steps:
             data, v = _step_data(vin), _vars(vin)
             t_step, t_width = 60e-6, 180e-6
-            hi_w, lo_w = (t_step + 0.5 * t_width, t_step + t_width - 1e-6), (40e-6, t_step - 0.5e-6)
+            ls = tp.load_step(data, v)
+            hi0, hi1 = ls["windows_s"]["high"]
+            hi_w, lo_w = (0.5 * (hi0 + hi1), hi1 - 1e-6), (40e-6, t_step - 0.5e-6)
+            vl = tp.load_voltage(data)
             self._steps[vin] = {
                 "vin": vin, "data": data, "vars": v, "i_low": 2.0, "i_high": 38.0, "t_step": t_step, "t_width": t_width,
-                "load_step": tp.load_step(data, v), "high": tp.stage_numbers(data, v, *hi_w),
-                "low": tp.stage_numbers(data, v, *lo_w), "level_high": tp.plateau(data["time"], data["VLOAD"], *hi_w),
-                "level_low": tp.plateau(data["time"], data["VLOAD"], *lo_w), "vic_max": float(data["VIC"].max()),
+                "fall_s": hi1, "load_step": ls, "high": tp.stage_numbers(data, v, *hi_w),
+                "low": tp.stage_numbers(data, v, *lo_w), "level_high": tp.plateau(data["time"], vl, *hi_w),
+                "level_low": tp.plateau(data["time"], vl, *lo_w), "vic_max": float(data["VIC"].max()),
                 "eff_high": tp.efficiency(data, v, *hi_w, 38.0), "eff_low": tp.efficiency(data, v, *lo_w, 2.0)}
         return self._steps[vin]
 
     def half(self):
         data, v = _step_data(12.0, 20.0, 20.0), _vars(12.0, "20", "20")
         w = (230e-6, 460e-6)
-        return {"data": data, "vars": v, "i": 20.0, "level": tp.plateau(data["time"], data["VLOAD"], *w),
+        return {"data": data, "vars": v, "i": 20.0, "level": tp.plateau(data["time"], tp.load_voltage(data), *w),
                 "stage": tp.stage_numbers(data, v, *w), "eff": tp.efficiency(data, v, *w, 20.0)}
 
     def loop(self):

@@ -28,7 +28,8 @@ from ..report import Param, check, val
 from .base import Slot
 from .buck import OPTIONAL, SUPPLEMENTARY_SPEC
 
-METHOD = "the simulation template's transient (a hand-drawn sheet with a generic constant-on-time controller)"
+METHOD = ("the simulation template's transient (a hand-drawn sheet with a generic constant-on-time controller); "
+          "the load voltage is VLOAD - LGND, across the load")
 OWN = "the template's own value"
 
 
@@ -104,16 +105,21 @@ class TemplateRuns:
             v = res["vars"]
             t_step, t_width = tp.parse_si(v["VAR_TEST"]["T_step"]), tp.parse_si(v["VAR_TEST"]["T_width"])
             i_low, i_high = tp.parse_si(v["VAR_TEST"]["I_low"]), tp.parse_si(v["VAR_TEST"]["I_high"])
-            # the plateaus, stopping short of the transitions on either side
-            hi_w = (t_step + 0.5 * t_width, t_step + t_width - 1e-6)
+            ls = tp.load_step(data, v)
+            # the plateaus, stopping short of the transitions on either side: the second
+            # half of the high level (which runs from the end of the rise to the start of
+            # the fall) and the 20 us before the step
+            hi0, hi1 = ls["windows_s"]["high"]
+            hi_w = (0.5 * (hi0 + hi1), hi1 - 1e-6)
             lo_w = (max(0.0, t_step - 20e-6), t_step - 0.5e-6)
+            vl = tp.load_voltage(data)
             self._steps[vin] = {
                 "vin": vin, "data": data, "vars": v, "run": {k: res[k] for k in ("npz", "elapsed_s", "changed") if k in res},
-                "i_low": i_low, "i_high": i_high, "t_step": t_step, "t_width": t_width,
-                "load_step": tp.load_step(data, v),
+                "i_low": i_low, "i_high": i_high, "t_step": t_step, "t_width": t_width, "fall_s": hi1,
+                "load_step": ls,
                 "high": tp.stage_numbers(data, v, *hi_w), "low": tp.stage_numbers(data, v, *lo_w),
-                "level_high": tp.plateau(data["time"], data["VLOAD"], *hi_w),
-                "level_low": tp.plateau(data["time"], data["VLOAD"], *lo_w),
+                "level_high": tp.plateau(data["time"], vl, *hi_w),
+                "level_low": tp.plateau(data["time"], vl, *lo_w),
                 "vic_max": float(data["VIC"].max()) if "VIC" in data else None,
                 "eff_high": tp.efficiency(data, v, *hi_w, i_high),
                 "eff_low": tp.efficiency(data, v, *lo_w, i_low),
@@ -129,7 +135,7 @@ class TemplateRuns:
             v = res["vars"]
             t_end = float(data["time"][-1])
             w = (0.5 * t_end, t_end)
-            self._half = {"data": data, "vars": v, "i": tp.parse_si(half), "level": tp.plateau(data["time"], data["VLOAD"], *w),
+            self._half = {"data": data, "vars": v, "i": tp.parse_si(half), "level": tp.plateau(data["time"], tp.load_voltage(data), *w),
                           "stage": tp.stage_numbers(data, v, *w), "eff": tp.efficiency(data, v, *w, tp.parse_si(half))}
         return self._half
 
@@ -192,7 +198,8 @@ def t_accuracy(ctx):
     worst = max(abs(x - R.vset) for x in levels)
     band = min(R.vset - val(lo), val(hi) - R.vset)
     c = _c("Output accuracy", f"{val(lo):.3f}-{val(hi):.3f} V at the load",
-           f"levels {min(levels):.4f}-{max(levels):.4f} V over the input corners at both loads (worst {worst * 1e3:.1f} mV from {R.vset:g} V)",
+           f"levels {min(levels):.4f}-{max(levels):.4f} V across the load over the input corners at both loads "
+           f"(worst {worst * 1e3:.1f} mV from {R.vset:g} V)",
            worst <= band, R.inputs | {"window low": lo, "window high": hi}, value=worst, limit=band, layout=True,
            to_complete="the remote-sense path's drops are added after layout")
     fig = figures.window(ctx.fig / "t_accuracy.png", R.vset, min(levels), max(levels), val(lo), val(hi),
@@ -300,7 +307,8 @@ def t_full_load(ctx):
     e = s["eff_high"]
     eta = e["efficiency"] if e else None
     c = _c("Full-load efficiency", f">= {val(lim):.1%} at {s['i_high']:g} A",
-           f"{eta:.1%} (P_in {e['p_in_w']:.2f} W, P_out {e['p_out_w']:.2f} W)" if eta is not None else "no input current saved",
+           f"{eta:.1%} (P_in {e['p_in_w']:.2f} W at the board, after {e.get('p_source_loss_w', 0.0):.2f} W in the "
+           f"template's source resistance; P_out {e['p_out_w']:.2f} W across the load)" if eta is not None else "no input current saved",
            None if eta is None else eta >= val(lim), R.inputs | {"efficiency limit": lim},
            missing_model="gate, driver and bias losses, which the template does not model: an upper bound",
            value=eta, limit=val(lim), sense="min")
@@ -394,8 +402,9 @@ def t_light(ctx):
     data = s["data"]
     t0, t1 = lvl["window_s"] if "window_s" in lvl else (max(0.0, s["t_step"] - 20e-6), s["t_step"])
     m = (data["time"] >= t0) & (data["time"] <= t1)
+    vl = tp.load_voltage(data)
     fig = figures.curves(ctx.fig / "t_light_load.png",
-                         [{"ylabel": "V at the load", "series": {"VLOAD": (data["time"][m] * 1e6, data["VLOAD"][m])}}],
+                         [{"ylabel": "V across the load", "series": {tp.load_voltage_name(data): (data["time"][m] * 1e6, vl[m])}}],
                          title=f"Light load, {s['i_low']:g} A at Vin {s['vin']:g} V, from the template", xlabel="time (us)")
     return [c], {"Light-load output": fig}
 
@@ -431,7 +440,7 @@ def t_s01(ctx):
                        None, R.inputs, to_complete="the power stage's VIN and SW absolute maximum ratings", value=peak, layout=True))
     s = R.step(val(ctx.op["vin_max"]))
     data = s["data"]
-    w0 = s["t_step"] + s["t_width"] - 40e-6
+    w0 = s.get("fall_s", s["t_step"] + s["t_width"]) - 40e-6       # late on the high plateau
     m = (data["time"] >= w0) & (data["time"] <= w0 + 10e-6)
     limits = [(val(x), f"{n} {val(x):g} V") for n, x in (("SW abs max", sw_max), ("VIN abs max", vin_abs), ("SW abs min", sw_min)) if x is not None]
     series = {f"SW{k}": (data["time"][m] * 1e6, data[f"SW{k}"][m]) for k in (1, 2) if f"SW{k}" in data}

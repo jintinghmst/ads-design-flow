@@ -437,6 +437,20 @@ looks hand-drawn.
 
 ---
 
+Reviewed before the filled sheet went to its author (29 December, iteration 21). Four
+readings were wrong and are fixed: the load voltage was read against the simulator's
+ground, not across the load -- the template's return path lifts LGND by 3.8 mV at 38 A,
+which neither the load nor the controller's remote sense sees, so the 38 A level read
+1.0042 V where the load has 1.0004 V (`load_voltage`: VLOAD - LGND); the step's windows
+ignored its 18 us ramp -- ADS's pulse Width is the time at the high level, so the fall
+starts at 258 us, not 240 (`step_times`); the efficiency charged the template's assumed
+20 mOhm source resistance to the converter (P_in is now at the board, after it); and
+the flow's own modelling choice for Tau_ramp had displaced the author's assumption of
+the same thing and then counted as sourced (a source text that declares itself a
+MODELLING CHOICE is not a source: the template's own value stays). Three 10 uF input
+capacitors carried the 22 uF part number; they are GRM31CR71E106KA12 now, with the
+model's ESR and ESL. Bare numbers are written as the author writes them (2e6).
+
 ## Phase 2 — Close the simulation gaps
 
 **2.1 Layout extraction.** The highest-value item in the whole plan. It clears the

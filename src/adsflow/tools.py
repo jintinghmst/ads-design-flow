@@ -279,9 +279,10 @@ def run_template(project_dir: str, iteration: int | None = None, tests: list | N
     VAR_TEST) filled from iteration<N>/sim/inputs/buck_design.json and nothing else
     changed, and take every number from the template's own dataset. ``tests``, run in
     order (default: the load step alone, which is run first):
-    "load_step": the specification's load step; VLOAD against the load-transient limits,
-    the regulated level and ripple before the step, phase balance, interleaving, the
-    switch-node and inductor-current peaks, and an efficiency upper bound;
+    "load_step": the specification's load step; the voltage across the load (VLOAD - LGND)
+    against the load-transient limits, the regulated level and ripple before the step,
+    phase balance, interleaving, the switch-node and inductor-current peaks, and an
+    efficiency upper bound (input power at the board, after the template's R_source);
     "loop_gain": the template's injection source at one frequency per run, bisected to
     the 0 dB crossing: crossover and phase margin against the loop-stability limit;
     "light_load" and "full_load": the steady states at the step's two levels.
